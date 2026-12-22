@@ -13,11 +13,10 @@ export type ToolCallClass =
   | { kind: "foreign-mcp"; serverName: string; toolName: string }
   | { kind: "violation"; toolName: string };
 
-export type MappedEvent = {
-  parts: LanguageModelV3StreamPart[];
-  bridgeCall?: BridgeCall;
-  violation?: { toolName: string };
-};
+export type MappedEvent = { parts: LanguageModelV3StreamPart[] } & (
+  | { bridgeCall?: BridgeCall; violation?: never }
+  | { bridgeCall?: never; violation: { toolName: string } }
+);
 
 const TOOL_SUMMARY_KEY = "toolSummary";
 
@@ -52,7 +51,7 @@ export function classifyToolCall(tc: AcpToolCall): ToolCallClass {
   return { kind: "violation", toolName: name ?? "" };
 }
 
-function inputJson(tc: AcpToolCall, cls: ToolCallClass): string {
+function inputJson(tc: AcpToolCall, cls: Extract<ToolCallClass, { kind: "builtin" | "foreign-mcp" }>): string {
   if (cls.kind === "foreign-mcp" && isRecord(tc.rawInput) && tc.rawInput.Arguments !== undefined) {
     return JSON.stringify(tc.rawInput.Arguments);
   }
@@ -67,10 +66,6 @@ function resultText(tc: AcpToolCall): string {
   return "";
 }
 
-/**
- * Result for a built-in call agy reports as failed without output. agy does this
- * for every other call of a parallel batch once one call is denied.
- */
 export function cancelledCallText(toolName: string): string {
   return (
     `agy cancelled ${toolName} because another call in the same step was denied or failed. ` +
@@ -88,9 +83,7 @@ export class StreamMapper {
   private counter = 0;
   private readonly seen = new Set<string>();
   private readonly providerCalls = new Map<string, string>();
-  /** agy's final 429 or usage-limit message, set when agy stopped on a quota/rate limit. */
   rateLimit?: string;
-  /** Provider-executed calls that failed since agy last wrote text. */
   failedCalls: string[] = [];
 
   constructor(private readonly idPrefix = "") {}
@@ -98,7 +91,7 @@ export class StreamMapper {
   map(update: AcpSessionUpdate): MappedEvent {
     switch (update.sessionUpdate) {
       case "agent_message_chunk": {
-        // agy reports quota errors as chat text: drop its retry notices, keep the final one as an error.
+        // agy sends retry notices and quota errors as chat text.
         const text = update.content?.type === "text" ? update.content.text : undefined;
         if (text !== undefined && AGY_RETRY_LINE.test(text)) return { parts: [] };
         const final = text === undefined ? null : AGY_RATE_LIMIT_LINE.exec(text);
@@ -120,16 +113,15 @@ export class StreamMapper {
   }
 
   flush(): LanguageModelV3StreamPart[] {
-    return this.close();
+    const open = this.open;
+    if (!open) return [];
+    this.open = undefined;
+    return [{ type: `${open.kind}-end`, id: open.id }];
   }
 
-  /**
-   * Ends the turn: closes the open text block and gives every provider-executed
-   * call agy never finished an error result, so OpenCode does not report a
-   * missing tool result (agy can drop the update after a denied or aborted call).
-   */
   finish(): LanguageModelV3StreamPart[] {
-    const parts = this.close();
+    const parts = this.flush();
+    // agy can omit a terminal update after denial or abort; OpenCode requires a result.
     for (const [toolCallId, toolName] of this.providerCalls) {
       this.failedCalls.push(toolName);
       parts.push({
@@ -144,24 +136,17 @@ export class StreamMapper {
     return parts;
   }
 
-  private close(): LanguageModelV3StreamPart[] {
-    const open = this.open;
-    if (!open) return [];
-    this.open = undefined;
-    return [{ type: `${open.kind}-end`, id: open.id }];
-  }
-
   private chunk(kind: "text" | "reasoning", content: { type: string; text?: string }): LanguageModelV3StreamPart[] {
     if (content?.type !== "text" || !content.text) return [];
     if (kind === "text") this.failedCalls = [];
     const parts: LanguageModelV3StreamPart[] = [];
     if (this.open?.kind !== kind) {
-      parts.push(...this.close());
+      parts.push(...this.flush());
       const id = `${this.idPrefix}${kind}-${this.counter++}`;
       this.open = { kind, id };
       parts.push({ type: `${kind}-start`, id });
     }
-    parts.push({ type: `${kind}-delta`, id: this.open!.id, delta: content.text });
+    parts.push({ type: `${kind}-delta`, id: this.open.id, delta: content.text });
     return parts;
   }
 
@@ -169,7 +154,7 @@ export class StreamMapper {
     if (this.seen.has(tc.toolCallId)) return { parts: [] };
     this.seen.add(tc.toolCallId);
     const cls = classifyToolCall(tc);
-    const parts = this.close();
+    const parts = this.flush();
     switch (cls.kind) {
       case "violation":
         return { parts, violation: { toolName: cls.toolName } };
@@ -203,7 +188,7 @@ export class StreamMapper {
     if (toolName === undefined) return [];
     if (tc.status !== "completed" && tc.status !== "failed") return [];
     this.providerCalls.delete(tc.toolCallId);
-    const parts = this.close();
+    const parts = this.flush();
     const failed = tc.status === "failed";
     if (failed) this.failedCalls.push(toolName);
     const text = resultText(tc);
@@ -233,24 +218,23 @@ export function mapStopReason(r: PromptResult["stopReason"]): LanguageModelV3Fin
 }
 
 export function mapUsage(u?: AcpUsage): LanguageModelV3Usage {
-  const input = u?.inputTokens;
+  const noCache = u?.inputTokens;
   const cacheRead = u?.cachedReadTokens;
   const cacheWrite = u?.cachedWriteTokens;
-  const out = u?.outputTokens;
-  const thought = u?.thoughtTokens;
-  // agy reports inputTokens as non-cached input (totalTokens = input + cachedRead + cachedWrite + output).
-  const hasInput = input !== undefined || cacheRead !== undefined || cacheWrite !== undefined;
+  const output = u?.outputTokens;
+  const reasoning = u?.thoughtTokens;
+  const hasInput = noCache !== undefined || cacheRead !== undefined || cacheWrite !== undefined;
   return {
     inputTokens: {
-      total: hasInput ? (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0) : undefined,
-      noCache: input,
+      total: hasInput ? (noCache ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0) : undefined,
+      noCache,
       cacheRead,
       cacheWrite,
     },
     outputTokens: {
-      total: out,
-      text: out !== undefined && thought !== undefined ? Math.max(0, out - thought) : undefined,
-      reasoning: thought,
+      total: output,
+      text: output !== undefined && reasoning !== undefined ? Math.max(0, output - reasoning) : undefined,
+      reasoning,
     },
   };
 }

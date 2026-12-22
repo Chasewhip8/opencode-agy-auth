@@ -29,7 +29,6 @@ export interface RequestOptions {
   signal?: AbortSignal;
 }
 
-// Only the envelope belongs to the transport. The caller decodes each method's payload.
 const decodeLine = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct({
   id: Schema.optionalKey(Schema.NullOr(Schema.Union([Schema.String, Schema.Number]))),
   method: Schema.optionalKey(Schema.String),
@@ -46,7 +45,6 @@ const isRpcError = Schema.is(Schema.Struct({
 type NotificationHandler = (params: unknown) => void;
 type RequestHandler = (params: unknown) => unknown;
 
-/** JSON-RPC 2.0 over newline-delimited JSON streams. */
 export class JsonRpcConnection {
   private readonly closing = Deferred.makeUnsafe<Error | undefined>();
   readonly closed = Effect.runPromise(Deferred.await(this.closing));
@@ -84,7 +82,7 @@ export class JsonRpcConnection {
       const reply = yield* Deferred.make<unknown, Error>();
       const abort = () => Deferred.doneUnsafe(reply, Effect.fail(new RequestAborted({ method })));
       const wait = Deferred.await(reply);
-      // Register before writing: a synchronous stream can answer or fail inside write().
+      // A synchronous stream can reply inside write().
       return yield* Effect.acquireUseRelease(
         Effect.sync(() => {
           this.pending.set(id, reply);
@@ -187,9 +185,7 @@ export class JsonRpcConnection {
     for (const handler of this.notificationHandlers.get(method) ?? []) {
       try {
         handler(params);
-      } catch {
-        // A faulty handler must not break the connection.
-      }
+      } catch {}
     }
   }
 
@@ -199,7 +195,7 @@ export class JsonRpcConnection {
       this.write({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } });
       return;
     }
-    // Permission handlers may wait on the host. Don't retain the connection after close.
+    // The host may still be waiting for a permission decision when the connection closes.
     Effect.tryPromise({
       try: async () => handler(params),
       catch: (err) => ({ code: -32603, message: err instanceof Error ? err.message : String(err) }),

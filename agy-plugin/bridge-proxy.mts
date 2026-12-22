@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-// A separate executable launched by agy, outside OpenCode's module loader.
-// Keep it dependency-free and use only erasable types for Node 24 and Bun.
 import readline from "node:readline";
 
 const url = process.env.AGY_ACP_BRIDGE_URL;
@@ -79,8 +77,7 @@ async function send(message: Message) {
     const text = await res.text();
     if (shutdown.signal.aborted) return;
     for (const reply of parseBody(res.headers.get("content-type") ?? "", text)) {
-      // Transport-level errors (e.g. a pre-initialize server/discover) carry id null; agy
-      // drops replies it cannot correlate, so echo the request id.
+      // agy drops id-less errors from pre-initialize server/discover.
       if (isMessage(reply) && reply.error && reply.id == null && message.id != null) {
         reply.id = message.id;
       }
@@ -109,8 +106,7 @@ function forward(line: string): void {
     return;
   }
   if (!isMessage(message)) return;
-  // Only initialization is a barrier. Parallel calls must be able to resolve
-  // out of order while their writes to stdout stay serialized.
+  // Waiting on the previous tool call here would deadlock parallel batches.
   const sent = initPending.then(() => send(message));
   if (message.method === "initialize") initPending = sent;
 }

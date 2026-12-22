@@ -8,12 +8,7 @@ import { FORK_HEADER, KIND_HEADER, SESSION_HEADER, SIDE_POOL_KEY } from "../../s
 import { AgyAcpProcess } from "../../src/acp/process";
 import { host } from "../fixtures/host";
 
-/**
- * Live smoke test against the real agy binary. Opt in with AGY_ACP_LIVE=1.
- * Uses GEMINI_API_KEY when set, otherwise the existing agy Google login
- * (the plugin never reads agy's tokens). Installs the opencode-bridge agy
- * plugin globally, like a first real turn does.
- */
+// Opt-in because these calls use real credentials and install the bridge globally.
 const LIVE = process.env.AGY_ACP_LIVE === "1";
 const MODEL = process.env.AGY_ACP_LIVE_MODEL ?? "gemini-4-neon-low";
 
@@ -43,7 +38,6 @@ describe.skipIf(!LIVE)("live agy acp", () => {
   const work = LIVE ? mkdtempSync(path.join(os.tmpdir(), "agy-live-")) : "";
   const apiKey = process.env.GEMINI_API_KEY;
   const regs: ReturnType<typeof host>[] = [];
-  // Set once the echo round trip proves the bridge is connected; the write_file case depends on it.
   let bridgeVerified = false;
 
   afterAll(async () => {
@@ -124,7 +118,6 @@ describe.skipIf(!LIVE)("live agy acp", () => {
   });
 
   it("never lets write_file succeed", { timeout: 240_000 }, async () => {
-    // Guard against a vacuous pass: only meaningful when the bridge route works.
     expect(bridgeVerified, "echo round trip must pass first").toBe(true);
     const call = await modelFor();
     const parts = await call("live-3", [
@@ -159,7 +152,6 @@ describe.skipIf(!LIVE)("live agy acp", () => {
         { role: "assistant", content: [{ type: "text", text: parentText }] },
       ];
 
-      // 1. OpenCode tip-fork on primary opencode agent.
       const childParts = await call(
         "live-fork-child",
         [...history, user("What exact code did I ask you to remember? Reply with only the code.")],
@@ -173,15 +165,14 @@ describe.skipIf(!LIVE)("live agy acp", () => {
 
       const childLive = pool.get("live-fork-child");
       const childRecord = await Effect.runPromise(store.get("live-fork-child"));
-      expect(childLive?.forked).toBe(true);
       expect(childRecord?.agySessionId).toBeTruthy();
+      expect(childLive?.agySessionId).toBe(childRecord!.agySessionId);
       expect(childRecord?.agySessionId).not.toBe(parentRecord!.agySessionId);
 
       const childPromptCall = promptSpy.mock.calls.find(([sid]) => sid === childRecord!.agySessionId);
       expect(childPromptCall).toBeDefined();
       expect(JSON.stringify(childPromptCall![1])).not.toContain(token);
 
-      // 2. Compaction side call forks cross-process on opencode-side and closes its throwaway fork.
       const compactParts = await call(
         "live-fork-parent",
         [...history, user("Summarize the exact code mentioned earlier in one short sentence.")],
@@ -214,7 +205,6 @@ describe.skipIf(!LIVE)("live agy acp", () => {
     try {
       const { call, pool, store } = await setupModel();
       const token = "cobalt-9182";
-      // Turn 1: establish session history and warm prompt cache.
       const p1 = [user(`Remember the code ${token}. Reply only with stored.`)];
       const r1 = await call("live-pending-resume", p1, [echoTool]);
       expect(finishOf(r1).finishReason.unified).toBe("stop");
@@ -222,7 +212,6 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       const agySid = (await Effect.runPromise(store.get("live-pending-resume")))?.agySessionId;
       expect(agySid).toBeTruthy();
 
-      // Turn 2: trigger a real MCP bridge tool call so the session pauses in pendingTurn: true.
       const p2: LanguageModelV3CallOptions["prompt"] = [
         ...p1,
         { role: "assistant", content: [{ type: "text", text: r1Text }] },
@@ -234,11 +223,8 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       expect(finishOf(r2).finishReason.unified).toBe("tool-calls");
       expect((await Effect.runPromise(store.get("live-pending-resume")))?.pendingTurn).toBe(true);
 
-      // Kill the agy process while the MCP tool call is still paused in-flight.
       await pool.get("live-pending-resume")!.proc.dispose();
 
-      // Turn 3: deliver a tool result containing a token absent from the tool arguments,
-      // and ask for both the earlier code and the tool output.
       const input = typeof toolCall.input === "string" ? JSON.parse(toolCall.input) : toolCall.input;
       const resultToken = "emerald-9412";
       const p3: LanguageModelV3CallOptions["prompt"] = [
@@ -280,7 +266,6 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       const session = "live-abort-pending-resume";
       const token = "amber-7314";
 
-      // Turn 1: establish session history and warm prompt cache.
       const p1 = [user(`Remember the code ${token}. Reply only with stored.`)];
       const r1 = await call(session, p1, [echoTool]);
       expect(finishOf(r1).finishReason.unified).toBe("stop");
@@ -288,7 +273,6 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       const agySid = (await Effect.runPromise(store.get(session)))?.agySessionId;
       expect(agySid).toBeTruthy();
 
-      // Turn 2: trigger a real MCP bridge tool call so the session pauses in pendingTurn: true.
       const ac = new AbortController();
       const p2: LanguageModelV3CallOptions["prompt"] = [
         ...p1,
@@ -301,7 +285,6 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       expect(finishOf(r2).finishReason.unified).toBe("tool-calls");
       expect((await Effect.runPromise(store.get(session)))?.pendingTurn).toBe(true);
 
-      // Abort while paused on the pending MCP tool call, then wait for cancel + interrupt persistence.
       const live = pool.get(session)!;
       const pausedTurn = live.turn!;
       ac.abort(new Error("user cancelled while paused"));
@@ -313,10 +296,8 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       expect(abortedRecord?.interrupted).toBe(true);
       expect(abortedRecord?.pendingTurn).toBeUndefined();
 
-      // Restart: kill the agy process.
       await live.proc.dispose();
 
-      // Turn 3: follow up after the cancelled tool call; should resume the same agy session and preserve cache.
       const p3: LanguageModelV3CallOptions["prompt"] = [
         ...p2,
         user("Never mind the echo tool. Reply only with the code I asked you to remember earlier."),

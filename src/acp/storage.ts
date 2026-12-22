@@ -5,24 +5,12 @@ import { Clock, Effect, Option, Schema } from "effect";
 import { agyAcpDataDir } from "./constants";
 import type { PersistedModel } from "./register-catalog";
 import { takeSession } from "./session-lock";
-import { SESSION_MAX_AGE_MS, type SessionRecord, type SessionStoreLike } from "./session-sync";
+import { SESSION_MAX_AGE_MS, SessionRecord, type SessionStoreLike } from "./session-sync";
 
 const MIGRATED = "migrations/sessions.json";
 const sessionKey = (id: string) => `sessions/${id}`;
 const catalogKey = (identity: string) => `catalog/${identity}`;
 
-const Hashes = Schema.mutable(Schema.Array(Schema.String));
-const Session = Schema.Struct({
-  agySessionId: Schema.NonEmptyString,
-  fingerprint: Schema.String,
-  authKey: Schema.optionalKey(Schema.String),
-  messageHashes: Hashes,
-  interrupted: Schema.Boolean,
-  submittedHashes: Schema.optionalKey(Hashes),
-  pendingTurn: Schema.optionalKey(Schema.Boolean),
-  deliveredCount: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
-  updatedAt: Schema.Finite,
-});
 const Catalog = Schema.mutable(Schema.Array(Schema.Struct({
   modelId: Schema.NonEmptyString,
   name: Schema.optionalKey(Schema.String),
@@ -31,26 +19,23 @@ const Catalog = Schema.mutable(Schema.Array(Schema.Struct({
 })));
 
 const decodeFile = Schema.decodeOption(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)));
-const decodeEntry = Schema.decodeUnknownOption(Session);
-// The initial v2 adapter stored JSON strings. New writes use host JSON values directly.
-const decodeSession = Schema.decodeUnknownOption(Schema.Union([Session, Schema.fromJsonString(Session)]));
+const decodeEntry = Schema.decodeUnknownOption(SessionRecord);
+// Older OpenCode storage entries were JSON strings.
+const decodeSession = Schema.decodeUnknownOption(Schema.Union([SessionRecord, Schema.fromJsonString(SessionRecord)]));
 const decodeCatalog = Schema.decodeUnknownOption(Schema.Union([Catalog, Schema.fromJsonString(Catalog)]));
 
-// Different locations get different storage objects for the same plugin ID.
-// Share the lock owner, not the storage facade, across those registrations.
+// Different locations get separate handles to the same plugin storage.
 const storageLocks = {};
 
 function withKey<A, E>(key: string, action: () => Effect.Effect<A, E>): Effect.Effect<A, E> {
   return Effect.scoped(Effect.andThen(takeSession(storageLocks, key), action));
 }
 
-// StorageDomain has no typed error channel. Degrade host defects to cache
-// misses, without swallowing interruption when the plugin scope closes.
+// StorageDomain reports failures as defects, not typed errors.
 function bestEffort<A>(action: Effect.Effect<A>): Effect.Effect<A | undefined> {
   return action.pipe(Effect.catchDefect(() => Effect.succeed(undefined)));
 }
 
-/** Import the read-only 1.6.1 snapshot once. A failed import can retry on the next setup. */
 export function migrateSessions(
   storage: StorageDomain,
   filePath = path.join(agyAcpDataDir(), "sessions.json"),
@@ -86,14 +71,12 @@ export function migrateSessions(
 
 function removeSession(storage: StorageDomain, key: string): Effect.Effect<void> {
   return Effect.gen(function* () {
-    // A prior migration may have stopped before writing the completion marker.
-    // Leave a tombstone only in that case, so a retry cannot resurrect this ID.
+    // A retry of a partial migration must not resurrect this session.
     if ((yield* storage.get(MIGRATED)) !== true) yield* storage.set(key, null);
     else yield* storage.remove(key);
   });
 }
 
-/** Keep each read/expiry or write in the caller's fiber under one per-session lock. */
 export class StorageSessionStore implements SessionStoreLike {
   constructor(
     private readonly storage: StorageDomain,
@@ -124,7 +107,6 @@ export class StorageSessionStore implements SessionStoreLike {
   }
 }
 
-/** Per-identity model catalog including learned limits and deprecated models. */
 export class CatalogCache {
   constructor(private readonly storage: StorageDomain) {}
 

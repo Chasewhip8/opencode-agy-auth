@@ -12,7 +12,7 @@ import {
 import { JsonRpcError } from "../../src/acp/rpc";
 
 describe("classifyAgyError", () => {
-  it("maps the ToS text to the exact copy", () => {
+  it("offers an appeal or an alternate sign-in after a Terms of Service suspension", () => {
     const e = new JsonRpcError(-32603, "Gemini access is disabled in this account for violation of Terms of Service.");
     expect(classifyAgyError(e)).toEqual({ code: "tos_disabled", message: TOS_DISABLED_TEXT });
     expect(TOS_DISABLED_TEXT).toBe(
@@ -110,9 +110,7 @@ describe("classifyAgyError", () => {
     });
     expect(classifyAgyError(new Error("5-hour third-party usage limit reached")).code).toBe("rate_limited");
     expect(classifyAgyError(new JsonRpcError(-32603, "Usage limit reached")).code).toBe("rate_limited");
-    // agy 1.5.28 fails NON_RETRYABLE_QUOTA_EXCEEDED immediately instead of retrying it.
     expect(classifyAgyError(new JsonRpcError(-32603, "NON_RETRYABLE_QUOTA_EXCEEDED")).code).toBe("rate_limited");
-    // agy 1.5.32 treats third-party/individual quota reached as hard quota exhaustion without metadata.
     expect(classifyAgyError(new Error("third-party quota reached"))).toEqual({
       code: "rate_limited",
       message: "third-party quota reached",
@@ -192,7 +190,7 @@ describe("parseRetryAfter", () => {
 });
 
 describe("toStreamError", () => {
-  it("maps hard quota rate_limited to APICallError 429 with quota_exceeded body and retry-after header", () => {
+  it("reports exhausted quota with a retry delay and one local reset time", () => {
     const nowMs = Date.parse("2026-12-21T22:00:00Z");
     const err = toStreamError(
       new AgyAcpError("rate_limited", "Usage limit reached. Resets at 2026-12-21T23:30:00Z."),
@@ -213,30 +211,32 @@ describe("toStreamError", () => {
       error: { code: "quota_exceeded", message: apiErr.message },
     });
 
-    // Does not double-append local time when already present.
     const alreadyLocal = toStreamError(
       new AgyAcpError("rate_limited", `Usage limit reached until 2026-12-21T23:30:00Z (resets ${resetLocal})`),
       nowMs,
     ) as APICallError;
     expect(alreadyLocal.message.split(resetLocal!).length - 1).toBe(1);
+  });
 
-    // Relative duration sets retry-after without appending local reset suffix.
-    const rel = toStreamError(new Error("NON_RETRYABLE_QUOTA_EXCEEDED: retry in 2h 15m"), nowMs) as APICallError;
+  it("converts relative delays to retry-after seconds without changing the message", () => {
+    const rel = toStreamError(new Error("NON_RETRYABLE_QUOTA_EXCEEDED: retry in 2h 15m")) as APICallError;
     expect(APICallError.isInstance(rel)).toBe(true);
     expect(rel.statusCode).toBe(429);
     expect(rel.responseHeaders).toEqual({ "retry-after": "8100" });
     expect(rel.message).toBe("NON_RETRYABLE_QUOTA_EXCEEDED: retry in 2h 15m");
     expect(JSON.parse(rel.responseBody!).error.code).toBe("quota_exceeded");
+  });
 
-    // Other hard quota phrasings also map to quota_exceeded.
-    for (const msg of ["third-party quota reached", "quota_exceeded", "quota exceeded for project"]) {
-      const mapped = toStreamError(new Error(msg), nowMs) as APICallError;
+  it.each(["third-party quota reached", "individual quota reached", "quota_exceeded", "quota exceeded for project"])(
+    "recognizes hard quota without reset metadata: %s",
+    (msg) => {
+      const mapped = toStreamError(new Error(msg)) as APICallError;
       expect(APICallError.isInstance(mapped)).toBe(true);
       expect(mapped.statusCode).toBe(429);
       expect(mapped.responseHeaders).toBeUndefined();
       expect(JSON.parse(mapped.responseBody!).error.code).toBe("quota_exceeded");
-    }
-  });
+    },
+  );
 
   it("maps transient 429 to APICallError 429 with rate_limit_exceeded body", () => {
     const err = toStreamError(new JsonRpcError(-32603, "RESOURCE_EXHAUSTED (code 429): retry in 45s"));
@@ -259,7 +259,7 @@ describe("toStreamError", () => {
     expect(JSON.parse(bare.responseBody!).error.code).toBe("rate_limit_exceeded");
   });
 
-  it("maps auth_required to 401, tos_disabled to 403, invalid_prompt to 400 (and context_length_exceeded on overflow text)", () => {
+  it("distinguishes authentication, account suspension, and invalid prompt errors", () => {
     const auth = toStreamError(new JsonRpcError(-32000, "Authentication required")) as APICallError;
     expect(APICallError.isInstance(auth)).toBe(true);
     expect(auth.statusCode).toBe(401);
@@ -308,7 +308,7 @@ describe("toStreamError", () => {
     }
   });
 
-  it("returns AgyAcpError unchanged for missing, too_old, plugin_install, bridge_unreachable, crash, empty_reply, other", () => {
+  it("keeps local failures as AgyAcpError", () => {
     const cases: Array<[unknown, string]> = [
       [{ status: "missing" }, "missing"],
       [{ status: "too_old", version: "1.0.0" }, "too_old"],

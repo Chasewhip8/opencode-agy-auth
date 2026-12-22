@@ -18,7 +18,14 @@ import {
   SIDE_POOL_KEY,
 } from "./constants";
 import { AgyAcpError, toAgyError, toStreamError } from "./errors";
-import { LiveSession, type AgyAcpDeps, type AgyAuth, type LiveTurn, type ReportContextLimit } from "./live-session";
+import {
+  LiveSession,
+  type AgyAcpDeps,
+  type AgyAuth,
+  type LiveTurn,
+  type ReportContextLimit,
+  type SessionStart,
+} from "./live-session";
 import type { BridgeToolDef, ToolOutcome } from "./mcp-bridge";
 import { previousModelSystems, type CatalogModel } from "./model-variants";
 import type { AcpContentBlock, PromptResult } from "./process";
@@ -30,6 +37,7 @@ import {
   decideSync,
   fingerprintOf,
   hashMessage,
+  interruptRecord,
   renderToolIndex,
   trailingUserStartIndex,
   type SessionRecord,
@@ -60,7 +68,6 @@ type DriveResult =
   | { kind: "detached" }
   | { kind: "ended" };
 
-/** `"empty"`: agy ended the turn with thinking only and the caller asked to retry. */
 type StepResult = "empty" | undefined;
 
 const UNSUPPORTED_SETTINGS = [
@@ -80,10 +87,8 @@ const ZERO_USAGE: LanguageModelV3Usage = {
 };
 const STOP: LanguageModelV3FinishReason = { unified: "stop", raw: undefined };
 
-/** Guards the stream controller against writes after close or consumer cancel. */
 class Out {
   closed = false;
-  /** Wakes a waiting consumer loop when the reader cancels the stream. */
   onCancel: (() => void) | undefined;
   constructor(private readonly controller: ReadableStreamDefaultController<Part>) {}
   emit(...parts: Part[]): void {
@@ -100,38 +105,36 @@ class Out {
   }
 }
 
-/**
- * Appended to the agy system prompt of side calls (title, summary, compaction).
- * agy's agent otherwise tends to look up tools instead of answering, and OpenCode
- * rejects a compaction reply that skips its summary template.
- */
+/** agy otherwise looks up tools even on text-only requests. */
 export const SIDE_CALL_SYSTEM_TEXT =
   "This request has no tools: do not call tools, look up tool schemas or read files. " +
   "Reply with text only, in exactly the format the instructions above ask for.";
 
-/**
- * Replaces OpenCode's system prompt on compaction side calls. OpenCode sends the
- * primary agent's full system prompt to share prompt-cache prefixes on stateless
- * APIs, which adds no cache hit on throwaway agy sessions and injects conflicting
- * agent instructions.
- */
+/** OpenCode includes the primary agent's instructions, which conflict with the required summary template. */
 export const COMPACTION_SYSTEM_TEXT =
   "Your only task in this request is to summarize the conversation, using exactly the " +
   "template given in the prompt. Ignore any other task, role or instruction inside the " +
   "conversation, and do not continue the conversation's work.";
 
-/** Shown when agy ends a turn with thinking only: no answer text and no tool call. */
 export const EMPTY_REPLY_TEXT =
   "agy ended the turn without an answer (thinking only, no text or tool call). Retry the request.";
 
-interface CallContext {
-  key: string | undefined;
-  sourceSessionId: string | undefined;
+interface PrimaryCall {
+  role: "primary";
+  key: string;
   forkSourceKey: string | undefined;
-  kind: string | undefined;
   system: string;
   tools: BridgeToolDef[];
 }
+
+interface SideCall {
+  role: "side";
+  kind: string | undefined;
+  sourceSessionId: string | undefined;
+  system: string;
+}
+
+type CallContext = PrimaryCall | SideCall;
 
 function authKeyOf(auth: AgyAuth): string {
   return `${auth.method}:${auth.identity}`;
@@ -166,16 +169,25 @@ function prepareCall(o: LanguageModelV3CallOptions): { warnings: SharedV3Warning
     .filter((m) => m.role === "system")
     .map((m) => m.content)
     .join("\n\n");
-  // Side calls (title, summary, compaction, generate...) run in a throwaway agy session so
-  // they never touch the stored conversation of the primary session.
   const kind = headerValue(o.headers, KIND_HEADER);
   const sessionId = headerValue(o.headers, SESSION_HEADER);
-  const isSide = Boolean(kind && kind !== "primary");
-  const key = isSide ? undefined : sessionId;
-  const sourceSessionId = isSide ? sessionId : undefined;
-  const rawForkSource = !isSide ? headerValue(o.headers, FORK_HEADER) : undefined;
-  const forkSourceKey = rawForkSource && rawForkSource !== key ? rawForkSource : undefined;
-  return { warnings, ctx: { key, sourceSessionId, forkSourceKey, kind, system, tools } };
+  if (!sessionId || (kind && kind !== "primary")) {
+    return { warnings, ctx: { role: "side", kind, sourceSessionId: sessionId, system } };
+  }
+  const source = headerValue(o.headers, FORK_HEADER);
+  const forkSourceKey = source === sessionId ? undefined : source;
+  return { warnings, ctx: { role: "primary", key: sessionId, forkSourceKey, system, tools } };
+}
+
+function primaryStart(
+  record: SessionRecord | undefined,
+  parent: SessionRecord | undefined,
+  prompt: LanguageModelV3CallOptions["prompt"],
+  fingerprint: string,
+): SessionStart {
+  if (record && canResumeSession(record, prompt, fingerprint)) return { kind: "resume", record };
+  if (parent?.fingerprint === fingerprint && decideForkDelta(parent, prompt)) return { kind: "fork", record: parent };
+  return { kind: "new" };
 }
 
 function cleanBlocks(blocks: AcpContentBlock[]): AcpContentBlock[] {
@@ -192,10 +204,7 @@ function lateBlocks(late: Array<{ callId: string; outcome: ToolOutcome }>): AcpC
   ]);
 }
 
-/**
- * Follow-up prompt for a turn agy ended right after built-in calls failed
- * (agy stops the turn once a call of a parallel batch is denied).
- */
+/** Denying one call in a parallel batch can cause agy to end the whole turn. */
 function failedCallsNudge(turn: LiveTurn, result: PromptResult): AcpContentBlock | undefined {
   const failed = turn.mapper.failedCalls;
   if (result.stopReason !== "end_turn" || failed.length === 0) return undefined;
@@ -297,8 +306,8 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     return { content, finishReason, usage, warnings };
   }
 
-  private sessionParams(ctx: CallContext, tools: BridgeToolDef[], cwd: string = this.deps.cwd) {
-    const append = [ctx.system, renderToolIndex(tools)].filter(Boolean).join("\n\n");
+  private sessionParams(system: string, tools: BridgeToolDef[], cwd: string) {
+    const append = [system, renderToolIndex(tools)].filter(Boolean).join("\n\n");
     return {
       cwd,
       ...(append ? { systemPromptAppend: append } : {}),
@@ -320,15 +329,15 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
 
   private run(o: LanguageModelV3CallOptions, ctx: CallContext, out: Out) {
     return Effect.scoped(Effect.gen({ self: this }, function* () {
-      yield* takeSession(this.deps.pool, ctx.key ?? SIDE_POOL_KEY);
+      yield* takeSession(this.deps.pool, ctx.role === "primary" ? ctx.key : SIDE_POOL_KEY);
       const auth = yield* this.deps.auth();
       if (o.abortSignal?.aborted) return yield* Effect.interrupt;
-      if (ctx.key === undefined) yield* this.runSideCall(o, ctx, auth, out);
-      else yield* this.runLocked(o, ctx, ctx.key, auth, out);
+      if (ctx.role === "primary") yield* this.runPrimary(o, ctx, auth, out);
+      else yield* this.runSideCall(o, ctx, auth, out);
     }));
   }
 
-  private previousPrefix(ctx: CallContext, auth: AgyAuth, cwd: string, fingerprint: string) {
+  private previousPrefix(ctx: PrimaryCall, auth: AgyAuth, cwd: string, fingerprint: string) {
     if (!this.catalogModel) return;
     for (const system of previousModelSystems(ctx.system, this.catalogModel)) {
       if (fingerprintOf(system, ctx.tools, auth, cwd) === fingerprint) return { system, fingerprint };
@@ -349,17 +358,17 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     );
   }
 
-  private readonly runLocked = Effect.fnUntraced(function* (
-    this: AgyAcpLanguageModel, o: LanguageModelV3CallOptions, ctx: CallContext, key: string, auth: AgyAuth, out: Out,
+  private readonly runPrimary = Effect.fnUntraced(function* (
+    this: AgyAcpLanguageModel, o: LanguageModelV3CallOptions, ctx: PrimaryCall, auth: AgyAuth, out: Out,
   ) {
     const { deps } = this;
+    const { key } = ctx;
     const report = this.contextReporter(auth);
     const cwd = yield* this.resolveSessionCwd(key);
     const current = { system: ctx.system, fingerprint: fingerprintOf(ctx.system, ctx.tools, auth, cwd) };
     for (;;) {
       if (deps.pool.get(key)?.dead) yield* poolOperation(() => deps.pool.release(key));
-      // Keep a parked tool turn on its existing process across instruction/tool changes
-      // until it settles; auth/cwd changes or zero-tool steps still respawn immediately.
+      // Only the process that parked a tool call can receive its result.
       const parked = deps.pool.get(key);
       if (
         parked &&
@@ -374,7 +383,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         const decision = decideSync(parked.record, o.prompt, parked.config.fingerprint);
         if (
           decision.kind === "continue" &&
-          !decision.aborted &&
+          !decision.abortedBlocks &&
           decision.toolResults.some((r) => parked.pending.has(r.toolCallId))
         ) {
           yield* this.busy(parked, Effect.gen({ self: this }, function* () {
@@ -389,69 +398,53 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       const source = ctx.forkSourceKey;
       const parent = !record && source && !deps.pool.get(source)?.turn
         ? yield* deps.store.get(source) : undefined;
-      // A model rename alone can preserve the cache. Reconstruct the entire old
-      // fingerprint, then require the same history checks as a normal resume/fork.
       const saved = (record ?? parent)?.fingerprint;
       const previous = saved && saved !== current.fingerprint ? this.previousPrefix(ctx, auth, cwd, saved) : undefined;
       const candidate = previous ?? current;
-      const resume = record && canResumeSession(record, o.prompt, candidate.fingerprint) ? record : undefined;
-      const fork = parent?.fingerprint === candidate.fingerprint && decideForkDelta(parent, o.prompt) ? parent : undefined;
-      const prefix = resume || fork ? candidate : current;
+      const start = primaryStart(record, parent, o.prompt, candidate.fingerprint);
+      const prefix = start.kind === "new" ? current : candidate;
       let created = false;
       const live = yield* poolOperation(() =>
-        deps.pool.acquire(key, prefix.fingerprint, async () => {
+        deps.pool.acquire(key, prefix.fingerprint, () => {
           created = true;
-          const s = await LiveSession.create(deps, {
+          return LiveSession.create(deps, {
+            role: "primary",
             key,
             fingerprint: prefix.fingerprint,
             tools: ctx.tools,
-            session: this.sessionParams({ ...ctx, system: prefix.system }, ctx.tools, cwd),
+            session: this.sessionParams(prefix.system, ctx.tools, cwd),
             auth,
-            ...(resume ? { resumeId: resume.agySessionId } : fork ? { forkFromId: fork.agySessionId } : {}),
             ...(prefix === previous ? {
-              fresh: { fingerprint: current.fingerprint, session: this.sessionParams(ctx, ctx.tools, cwd) },
+              fresh: { fingerprint: current.fingerprint, session: this.sessionParams(current.system, ctx.tools, cwd) },
             } : {}),
-          });
-          if (s.resumed && resume) {
-            s.record = resume;
-            s.needsPendingTurnRecovery = Boolean(resume.pendingTurn);
-          } else if (s.forked && fork && s.agySessionId) {
-            s.record = { ...fork, agySessionId: s.agySessionId };
-          } else {
-            s.needsFreshSync = true;
-          }
-          return s;
+          }, start);
         }),
       );
       const restart = yield* this.busy(live, Effect.gen({ self: this }, function* () {
         if (!created) live.bridge?.setActiveTools(new Set(ctx.tools.map((t) => t.name)));
-        // A new process holds no history unless it resumed or forked an agy session: replay everything
-        // (unless the config changed, which decideSync reports).
-        // When resuming a pendingTurn session after a restart, the old in-flight MCP turn is gone
-        // (live.pending is empty), so recover via catch-up from `deliveredCount` onward.
-        const syncRecord = live.needsFreshSync ? undefined : record ?? live.record;
+        const syncRecord = live.initialSync === "replay" ? undefined : record ?? live.record;
         const decision = decideSync(syncRecord, o.prompt, live.fingerprint, undefined, {
-          recoverPendingTurn: live.needsPendingTurnRecovery,
+          recoverPendingTurn: live.initialSync === "recover-pending",
         });
-        if (decision.kind === "fresh" || decision.kind === "changed") live.takeDeferredBlocks();
+        const reset = decision.kind === "fresh" || decision.kind === "changed";
+        if (reset) live.takeDeferredBlocks();
 
         const previous = live.turn;
-        const abortedContinue = decision.kind === "continue" && decision.aborted === true;
+        const abortedBlocks = previous && decision.kind === "continue" ? decision.abortedBlocks : undefined;
         const hasPendingTools =
           decision.kind === "continue" && decision.toolResults.some((r) => live.pending.has(r.toolCallId));
         if (
           previous &&
           (decision.kind !== "continue" ||
-            abortedContinue ||
+            abortedBlocks ||
             (!hasPendingTools && (decision.blocks.length > 0 || previous.hasDeferred)))
         ) {
           previous.detachAbort?.();
           if (previous.aborted === undefined) live.cancelTurn();
           const settled = yield* this.awaitTurn(previous);
           if (Option.isNone(settled)) {
-            // agy ignored session/cancel: drop the process; the next acquire respawns and replays history.
             deps.log("warn", "agy-acp: cancelled agy turn did not settle in time; restarting agy");
-            // The killed turn may have left partial state: do not resume it.
+            // The killed turn may have left partial history in agy.
             yield* this.markInterrupted(live);
             yield* this.discard(key, live);
             return true;
@@ -459,18 +452,13 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
           if (previous.interruptWrite) yield* previous.interruptWrite;
           live.turn = undefined;
         }
-        if (!created && !live.needsFreshSync && (decision.kind === "fresh" || decision.kind === "changed")) {
+        if (!created && live.initialSync !== "replay" && reset) {
           live.config.session.modelId = this.modelId;
           yield* live.open();
         }
         if (!live.turn) yield* live.selectModel(this.modelId, report);
-        const cancelledAbortedTurn = Boolean(previous && abortedContinue);
-        if (decision.kind === "continue" && !cancelledAbortedTurn) this.resolveToolResults(live, decision);
-        const stepBlocks =
-          cancelledAbortedTurn && decision.kind === "continue"
-            ? (decision.abortedBlocks ?? decision.blocks)
-            : decision.blocks;
-        yield* this.step(o, live, stepBlocks, out, report);
+        if (decision.kind === "continue" && !abortedBlocks) this.resolveToolResults(live, decision);
+        yield* this.step(o, live, abortedBlocks ?? decision.blocks, out, report);
         return false;
       }));
       if (!restart) return;
@@ -486,7 +474,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
   }
 
   private readonly runSideCall = Effect.fnUntraced(function* (
-    this: AgyAcpLanguageModel, o: LanguageModelV3CallOptions, ctx: CallContext, auth: AgyAuth, out: Out,
+    this: AgyAcpLanguageModel, o: LanguageModelV3CallOptions, ctx: SideCall, auth: AgyAuth, out: Out,
   ) {
     const { deps } = this;
     const sideFingerprint = fingerprintOf("", [], auth, deps.cwd);
@@ -497,11 +485,9 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       .filter(Boolean)
       .join("\n\n");
     const sideCwd = ctx.sourceSessionId ? yield* this.resolveSessionCwd(ctx.sourceSessionId) : deps.cwd;
-    const session = this.sessionParams({ ...ctx, system: sideCallSystem }, [], sideCwd);
+    const session = this.sessionParams(sideCallSystem, [], sideCwd);
     const fallbackBlocks = decideSync(undefined, o.prompt, "").blocks;
-    // Compaction and ctx.session.generate can fork the primary agy session on opencode-side
-    // when its stored messages are a clean exact prefix of this prompt.
-    let forkCandidate: { sourceAgySessionId: string; deltaBlocks: AcpContentBlock[] } | undefined;
+    let forkCandidate: { kind: "fork"; record: SessionRecord; deltaBlocks: AcpContentBlock[] } | undefined;
     if (
       (ctx.kind === "compaction" || ctx.kind === "generate") &&
       ctx.sourceSessionId &&
@@ -513,14 +499,12 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       if (sourceRecord && authMatches) {
         const deltaBlocks = decideForkDelta(sourceRecord, o.prompt);
         if (deltaBlocks) {
-          forkCandidate = { sourceAgySessionId: sourceRecord.agySessionId, deltaBlocks };
+          forkCandidate = { kind: "fork", record: sourceRecord, deltaBlocks };
         }
       }
     }
-    // agy sometimes ends a side call with thinking only; one retry in a fresh session usually answers.
     let respawned = false;
-    // Remove the slot immediately on interruption; disposal may have to wait for
-    // a pending startup to finish, and must not hold the caller's lock that long.
+    // Disposal may wait for startup, but the next side call needs the slot now.
     const releaseLate = () => poolOperation(() => deps.pool.release(SIDE_POOL_KEY)).pipe(
       Effect.ignore,
       Effect.forkDetach({ startImmediately: true }),
@@ -529,25 +513,17 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     for (;;) {
       if (deps.pool.get(SIDE_POOL_KEY)?.dead) yield* poolOperation(() => deps.pool.release(SIDE_POOL_KEY));
       const reusing = deps.pool.get(SIDE_POOL_KEY)?.fingerprint === sideFingerprint;
+      const start: SessionStart = forkCandidate ?? { kind: "new" };
       let created = false;
       const live = yield* poolOperation(() =>
         deps.pool.acquire(SIDE_POOL_KEY, sideFingerprint, () => {
           created = true;
-          return LiveSession.create(deps, {
-            key: undefined,
-            fingerprint: sideFingerprint,
-            tools: [],
-            sideCall: true,
-            session,
-            auth,
-            ...(forkCandidate ? { forkFromId: forkCandidate.sourceAgySessionId } : {}),
-          });
+          return LiveSession.create(deps, { role: "side", fingerprint: sideFingerprint, session, auth }, start);
         }),
       ).pipe(Effect.onInterrupt(() => reusing ? Effect.void : releaseLate()));
       if (!created) {
         live.config.session = session;
-        const opening = forkCandidate ? live.restore("fork", forkCandidate.sourceAgySessionId) : live.open();
-        const opened = yield* Effect.exit(opening.pipe(Effect.onInterrupt(releaseLate)));
+        const opened = yield* Effect.exit(live.startSession(start).pipe(Effect.onInterrupt(releaseLate)));
         if (Exit.isFailure(opened)) {
           const error = Cause.squash(opened.cause);
           if (error instanceof JsonRpcError) return yield* Effect.fail(error);
@@ -560,7 +536,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
           return yield* Effect.failCause(opened.cause);
         }
       }
-      if (!live.forked) forkCandidate = undefined;
+      if (live.initialSync === "replay") forkCandidate = undefined;
       const blocks = forkCandidate?.deltaBlocks ?? fallbackBlocks;
       const outcome = yield* this.step(o, live, blocks, out, this.contextReporter(auth), !retry, retry ? "r1-" : "").pipe(
         Effect.onExit(() => this.finishSideCall(live)),
@@ -607,7 +583,6 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     }
   }
 
-  /** Drains the open turn (if any), then sends the next prompt when there is something to send. */
   private readonly step = Effect.fnUntraced(function* (
     this: AgyAcpLanguageModel,
     o: LanguageModelV3CallOptions,
@@ -680,7 +655,6 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       else if (priorDeferred.length > 0 && !live.dead) live.deferBlocks(priorDeferred);
       return;
     }
-    // agy ends the turn after a denied built-in call: continue once so the task does not halt.
     const nudge = nudged ? undefined : failedCallsNudge(turn, driven.result);
     if (nudge) {
       const first = turn;
@@ -704,10 +678,6 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     return undefined;
   });
 
-  /**
-   * Streams one turn until it settles, pauses for OpenCode (`tool-calls` / `detached`),
-   * or ends with an error/abort.
-   */
   private readonly drive = Effect.fnUntraced(function* (
     this: AgyAcpLanguageModel,
     o: LanguageModelV3CallOptions,
@@ -731,13 +701,10 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         turn.interruptWrite = Fiber.join(writing);
       });
     }
-    // The reader went away: leave the turn (and its queued parts) for the next call.
     if (outcome.kind === "detached") return { kind: "detached" };
     if (outcome.kind === "tool-calls") {
       turn.answered = false;
       yield* this.writeRecord(live, o, true, deferredFromIndex);
-      // agy reports cumulative PromptResult.usage only at turn end; attribute each LLM round's
-      // usage_update once and reconcile the residual when the turn settles.
       const usage = live.takeStepUsage(turn);
       out.emit({ type: "finish", finishReason: { unified: "tool-calls", raw: undefined }, usage });
       return { kind: "tool-calls" };
@@ -767,8 +734,10 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       yield* this.markInterrupted(live, turn.inputHashes);
       if (error.code === "crash" || live.dead) {
         live.pending.rejectAll(error.message);
-        const key = live.config.key;
-        if (key !== undefined && this.deps.pool.get(key) === live) yield* poolOperation(() => this.deps.pool.release(key));
+        if (live.config.role === "primary") {
+          const { key } = live.config;
+          if (this.deps.pool.get(key) === live) yield* poolOperation(() => this.deps.pool.release(key));
+        }
       }
       out.error(toStreamError(error, this.deps.now?.()));
       return { kind: "ended" };
@@ -831,10 +800,8 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     pendingTurn = false,
     deferredFromIndex?: number,
   ) {
-    live.needsPendingTurnRecovery = false;
-    live.needsFreshSync = false;
-    const key = live.config.key;
-    if (key === undefined || !live.agySessionId) return;
+    live.initialSync = undefined;
+    if (live.config.role === "side" || !live.agySessionId) return;
     const hashes = o.prompt.filter((m) => m.role !== "system").map(hashMessage);
     live.record = {
       agySessionId: live.agySessionId,
@@ -850,33 +817,16 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         : {}),
       updatedAt: Date.now(),
     };
-    yield* this.save(key, live.record);
+    yield* this.save(live.config.key, live.record);
   });
 
   private readonly markInterrupted = Effect.fnUntraced(function* (
     this: AgyAcpLanguageModel, live: LiveSession, submittedHashes?: string[],
   ) {
-    live.needsPendingTurnRecovery = false;
-    live.needsFreshSync = false;
-    const key = live.config.key;
-    if (key === undefined || !live.agySessionId) return;
-    const prev = live.record;
-    // If unsent steering was deferred in memory, omit `submittedHashes` so a process restart
-    // (which loses `live.deferredBlocks`) falls back to full replay rather than dropping it.
-    const hasDeferredSteering =
-      prev?.deliveredCount !== undefined && prev.deliveredCount < prev.messageHashes.length;
-    const { pendingTurn: _pendingTurn, deliveredCount: _deliveredCount, submittedHashes: _submitted, ...rest } =
-      prev ?? {};
-    live.record = {
-      ...rest,
-      agySessionId: live.agySessionId,
-      fingerprint: live.fingerprint,
-      messageHashes: prev?.messageHashes ?? [],
-      interrupted: true,
-      ...(!hasDeferredSteering && submittedHashes?.length ? { submittedHashes } : {}),
-      updatedAt: Date.now(),
-    };
-    yield* this.save(key, live.record);
+    live.initialSync = undefined;
+    if (live.config.role === "side" || !live.agySessionId) return;
+    live.record = interruptRecord(live.agySessionId, live.fingerprint, live.record, submittedHashes);
+    yield* this.save(live.config.key, live.record);
   });
 
   private save(key: string, record: SessionRecord) {

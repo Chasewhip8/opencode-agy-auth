@@ -3,8 +3,7 @@ import { Effect, Semaphore } from "effect";
 type Lock = { semaphore: Semaphore.Semaphore; users: number };
 const pools = new WeakMap<object, Map<string, Lock>>();
 
-/** Holds one session until the scope closes. Count waiters too, so cancellation
- * can never split a queue between two semaphores for the same key. */
+// Count waiters too: cancellation must not split a queue between two locks.
 export const takeSession = Effect.fnUntraced(function* (owner: object, key: string) {
   const locks = pools.get(owner) ?? new Map<string, Lock>();
   pools.set(owner, locks);

@@ -8,7 +8,6 @@ const aborted = Schema.is(Schema.Struct({ error: Schema.Struct({ type: Schema.Li
 // Preserve failure semantics before the AI SDK flattens tool errors to text.
 export function flagContextToolErrors(
   messages: readonly SessionRequestMessage[],
-  providerID = AGY_ACP_PROVIDER_ID,
 ): SessionRequestMessage[] {
   return messages.map((message) => {
     if (message.role !== "tool" && message.role !== "assistant") return message;
@@ -19,7 +18,7 @@ export function flagContextToolErrors(
       const meta = part.native ?? part.providerMetadata;
       const metadata = {
         ...meta,
-        [providerID]: { ...meta?.[providerID], toolError: true, toolAborted: aborted(part.result.value) },
+        [AGY_ACP_PROVIDER_ID]: { ...meta?.[AGY_ACP_PROVIDER_ID], toolError: true, toolAborted: aborted(part.result.value) },
       };
       return part.native ? { ...part, native: metadata } : { ...part, providerMetadata: metadata };
     }

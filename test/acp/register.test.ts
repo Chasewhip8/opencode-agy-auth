@@ -59,9 +59,28 @@ describe("native OpenCode registration", () => {
     expect((await h.model(neon)).modelId).toBe(high);
     expect((await h.model(neon, low)).modelId).toBe(low);
     expect((await h.model("standalone")).modelId).toBe("standalone");
+    expect((await h.model("standalone", "standalone")).modelId).toBe("standalone");
     await expect(h.model(neon, "standalone")).rejects.toThrow(/not available/);
     await expect(h.model("standalone", low)).rejects.toThrow(/not available/);
     expect(await h.call("sdk", {}, "other")).toEqual({});
+  });
+
+  it("rechecks a cached SDK selection against the new account before sending it to agy", async () => {
+    const h = await start({
+      listModels: () => Effect.succeed(inventory(high, low)),
+    });
+    const event = await h.call("sdk", {
+      model: { providerID, settings: { agyModelId: high } }, options: {},
+      sdk: undefined as { languageModel(id: string): { modelId: string } } | undefined,
+    });
+    const cached = event.sdk!;
+    expect(cached.languageModel(neon).modelId).toBe(high);
+    h.connect(login("new"));
+    const active = await Effect.runPromise(h.deps.auth());
+    h.deps.onModels!(inventory(low).models, active);
+    await vi.waitFor(() => expect(h.catalog().models.get(neon)?.variants).toHaveLength(1));
+    expect(() => cached.languageModel(neon)).toThrow(/not available/);
+    expect((await h.model(neon)).modelId).toBe(low);
   });
 
   it("uses current fork and cwd information only for primary requests, without host retries", async () => {

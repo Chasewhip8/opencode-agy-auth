@@ -1,6 +1,6 @@
 import { Effect, Option, Schema } from "effect";
 
-// Ignore an unreadable optional field, not the usage sample or tool update carrying it.
+// Drop malformed fields individually so valid token counts and tool updates survive.
 const optional = <S extends Schema.Constraint>(schema: S) =>
   Schema.optionalKey(Schema.catchDecoding<S>(() => Effect.succeed(Option.none()))(schema));
 

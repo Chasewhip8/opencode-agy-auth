@@ -144,6 +144,19 @@ describe("StorageSessionStore", () => {
     }));
   });
 
+  it.each([
+    { pendingTurn: true, interrupted: true, deliveredCount: 1 },
+    { pendingTurn: true, deliveredCount: 3 },
+    { pendingTurn: false, deliveredCount: 1 },
+  ])("discards an inconsistent checkpoint instead of guessing which messages were sent: %o", async (state) => {
+    const invalid = { ...makeRecord(), ...state };
+    const { storage } = memoryStorage({ "sessions/id": invalid });
+    const store = new StorageSessionStore(storage);
+    expect(await Effect.runPromise(store.get("id"))).toBeUndefined();
+    await Effect.runPromise(migrateSessions(storage, await legacyFile(JSON.stringify({ old: invalid }))));
+    expect(await Effect.runPromise(store.get("old"))).toBeUndefined();
+  });
+
   it("does not fail turns on host defects or synchronous storage errors", async () => {
     const file = await legacyFile();
     const defect = () => Effect.die(new Error("storage error"));

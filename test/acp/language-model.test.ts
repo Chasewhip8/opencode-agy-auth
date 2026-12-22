@@ -56,7 +56,6 @@ const READ_TOOL: LanguageModelV3FunctionTool = {
   inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
 };
 
-/** A prompt step that answers with text (a thinking-only turn is an error). */
 const PROMPT_OK = { expect: "session/prompt", notify: [chunk("ok")], reply: END };
 const user = (text: string): LanguageModelV3Message => ({ role: "user", content: [{ type: "text", text }] });
 const system = (content: string): LanguageModelV3Message => ({ role: "system", content });
@@ -243,7 +242,7 @@ const permissionReplies = (h: Harness) =>
   h.replies().filter((e) => e.message.result?.outcome).map((e) => e.message.result.outcome);
 
 describe("AgyAcpLanguageModel", () => {
-  it("streams_text_and_finishes", async () => {
+  it("streams text and finishes the turn", async () => {
     let logExistedAtInstall = true;
     const h = harness(
       [
@@ -448,7 +447,6 @@ describe("AgyAcpLanguageModel", () => {
     const f1 = finishOf(await run(h, opts(turn1, { tools: [READ_TOOL] })));
     expect(f1.usage.inputTokens).toEqual({ total: 4000, noCache: 4000, cacheRead: 0, cacheWrite: undefined });
 
-    // 1 minute later: still warm -> attributes 4000 cacheRead on step 1
     clock += 60_000;
     const turn2a = [...turn1, { role: "assistant" as const, content: [{ type: "text" as const, text: "hi" }] }, user("next")];
     const f2a = finishOf(await run(h, opts(turn2a, { tools: [READ_TOOL] })));
@@ -458,7 +456,6 @@ describe("AgyAcpLanguageModel", () => {
     const f2b = finishOf(await run(h, opts(turn2b, { tools: [READ_TOOL] })));
     expect(f2b.usage.inputTokens).toEqual({ total: 5200, noCache: 400, cacheRead: 4800, cacheWrite: undefined });
 
-    // >5 minutes later: cache TTL expired -> step 1 assumes cold
     clock += 300_001;
     const turn3a = [...turn2b, { role: "assistant" as const, content: [{ type: "text" as const, text: "ok" }] }, user("later")];
     const f3a = finishOf(await run(h, opts(turn3a, { tools: [READ_TOOL] })));
@@ -541,7 +538,6 @@ describe("AgyAcpLanguageModel", () => {
     const turn1 = [system("sys-1"), user("hello")];
     await run(h, opts(turn1, { tools: [READ_TOOL] }));
     clock += 10_000;
-    // History rewritten (e.g. compaction) with same fingerprint -> closeSession + session/new -> must start cold
     const turn2 = [system("sys-1"), user("compacted summary")];
     const f2 = finishOf(await run(h, opts(turn2, { tools: [READ_TOOL] })));
     expect(f2.usage.inputTokens).toEqual({ total: 6000, noCache: 6000, cacheRead: undefined, cacheWrite: undefined });
@@ -824,7 +820,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(s3.usage.outputTokens).toEqual({ total: 0, text: 0, reasoning: 0 });
   });
 
-  it("bridge_tool_round_trip", async () => {
+  it("delivers an OpenCode tool result through the bridge", async () => {
     const h = harness([
       INIT,
       AUTH,
@@ -909,7 +905,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(bridgeTexts(h).sort()).toEqual(["A", "B"]);
   });
 
-  it("late_result_prepended", async () => {
+  it("prepends a late tool result to the next prompt", async () => {
     const h = harness(
       [
         INIT,
@@ -1006,7 +1002,7 @@ describe("AgyAcpLanguageModel", () => {
     ]);
   });
 
-  it("bridge_not_connected_is_error", async () => {
+  it("reports an error if the bridge never connects", async () => {
     const h = harness([INIT, AUTH, NEW], { env: { FAKE_ACP_SKIP_BRIDGE: "1" }, deps: { bridgeConnectTimeoutMs: 50 } });
     const parts = await run(h, opts([user("hi")], { tools: [READ_TOOL] }));
     const errors = errorsOf(parts);
@@ -1108,7 +1104,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(JSON.parse(promptErr.responseBody).error.code).toBe("context_length_exceeded");
   });
 
-  it("plugin_install_failure_is_error", async () => {
+  it("reports a plugin installation failure", async () => {
     const h = harness([INIT, AUTH, NEW], {
       deps: { ensurePlugin: vi.fn(() => Effect.fail(new Error("install failed"))) },
     });
@@ -1120,7 +1116,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.starts()).toHaveLength(0);
   });
 
-  it("abort_while_tool_pending", async () => {
+  it("cancels a pending tool on abort and catches up on the next prompt", async () => {
     const claims = trackClaims();
     const h = harness([
       INIT,
@@ -1172,7 +1168,6 @@ describe("AgyAcpLanguageModel", () => {
       ],
     });
 
-    // Subcase 1: aborted tool result alone (no trailing user message).
     const claims = trackClaims();
     const h1 = harness([
       INIT,
@@ -1209,7 +1204,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(prompts1[1]![0]).toContain("<conversation-checkpoint>");
     expect(prompts1[1]![0]).toContain("Tool execution aborted");
 
-    // Subcase 2: aborted tool result followed by a new user message.
     const h2 = harness([
       INIT,
       AUTH,
@@ -1286,7 +1280,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.recv("session/prompt")).toHaveLength(0);
   });
 
-  it("cancels_turn_on_unlisted_builtin and permission_rejects_builtin", async () => {
+  it("rejects an unlisted built-in tool and cancels the turn", async () => {
     const h = harness([
       INIT,
       AUTH,
@@ -1321,7 +1315,7 @@ describe("AgyAcpLanguageModel", () => {
     await waitFor(() => h.recv("session/cancel").length === 1);
   });
 
-  it("permission_rejects_foreign_server", async () => {
+  it("rejects tool calls to another MCP server", async () => {
     const h = harness([
       INIT,
       AUTH,
@@ -1361,7 +1355,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(finishOf(parts).finishReason.unified).toBe("stop");
   });
 
-  it("crash_mid_turn_then_recovers", async () => {
+  it("recovers from a mid-turn crash", async () => {
     const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("par")], stderr: "segfault", exit: 1 }]);
     const parts = await run(h, opts([user("go")]));
     const errors = errorsOf(parts);
@@ -1385,7 +1379,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(prompts[1]![1]).toBe("retry");
   });
 
-  it("concurrent_sessions_isolated", async () => {
+  it("isolates concurrent sessions", async () => {
     const pool = new AgyProcessPool<LiveSession>();
     const store = new SessionStore(path.join(mkdtempSync(path.join(os.tmpdir(), "agy-lm-store-")), "s.json"));
     const steps = (text: string) => [
@@ -1428,7 +1422,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(bridgeTexts(b)).toEqual(["result B"]);
   });
 
-  it("api_key_env", async () => {
+  it("uses the active Gemini key instead of an inherited Google key", async () => {
     const h = harness([INIT, { expect: "authenticate", reply: {} }, NEW, PROMPT_OK], {
       env: { GOOGLE_API_KEY: "g" },
       deps: { auth: () => Effect.succeed({ method: "gemini-api-key", apiKey: "k", identity: "key:c1" }) },
@@ -1458,9 +1452,14 @@ describe("AgyAcpLanguageModel", () => {
     expect(onModels).toHaveBeenCalledWith(MODELS, { method: "oauth-personal", identity: "none" });
   });
 
-  it("no_session_header_uses_side_pool_without_bridge", async () => {
+  it.each([
+    { request: "a request without headers", headers: {} },
+    { request: "a primary request without a session", headers: { "X-OpenCode-Request-Kind": "primary" } },
+    { request: "a title request with a session", headers: { "X-OpenCode-Session-Id": "ses-1", "X-OpenCode-Request-Kind": "title" } },
+  ])("runs $request on the side process without tools or history writes", async ({ headers }) => {
     const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("Title")], reply: END }, CLOSE]);
-    const parts = await run(h, opts([system("Generate a title"), user("hello")], { tools: [READ_TOOL] }, ""));
+    const save = vi.spyOn(h.deps.store, "set");
+    const parts = await run(h, opts([system("Generate a title"), user("hello")], { tools: [READ_TOOL], headers }));
     expect(errorsOf(parts)).toHaveLength(0);
     expect(finishOf(parts).finishReason.unified).toBe("stop");
     const start = at(h.starts());
@@ -1475,33 +1474,10 @@ describe("AgyAcpLanguageModel", () => {
     expect(warm!.agySessionId).toBeUndefined();
     expect(h.recv("session/new")).toHaveLength(1);
     expect(h.recv("session/close")).toHaveLength(1);
-    expect(existsSync(path.join(h.dir, "sessions.json"))).toBe(false);
+    expect(save).not.toHaveBeenCalled();
     const append = paramsOf(h, "session/new")._meta.antigravity.systemPrompt.append;
     expect(append.startsWith("Generate a title\n\n")).toBe(true);
     expect(append).toContain(SIDE_CALL_SYSTEM_TEXT);
-  });
-
-  it("title_kind_uses_side_pool_even_with_session_header", async () => {
-    const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("Title")], reply: END }, CLOSE]);
-    const parts = await run(
-      h,
-      opts([system("Generate a title"), user("hello")], {
-        tools: [READ_TOOL],
-        headers: { "X-OpenCode-Session-Id": "ses-1", "X-OpenCode-Request-Kind": "title" },
-      }),
-    );
-    expect(errorsOf(parts)).toHaveLength(0);
-    expect(finishOf(parts).finishReason.unified).toBe("stop");
-    const start = at(h.starts());
-    expect(start.argv).toEqual([...AGY_SIDE_SPAWN_ARGS]);
-    expect(start.env.AGY_ACP_BRIDGE_URL).toBe("unset");
-    expect(start.env.AGY_ACP_BRIDGE_TOKEN).toBe("unset");
-    expect(h.bridge("tools/list")).toHaveLength(0);
-    expect(h.bridge("tools/call")).toHaveLength(0);
-    expect(h.deps.pool.get(SIDE_POOL_KEY)?.bridge).toBeUndefined();
-    expect(h.recv("session/new")).toHaveLength(1);
-    expect(h.recv("session/close")).toHaveLength(1);
-    expect(existsSync(path.join(h.dir, "sessions.json"))).toBe(false);
   });
 
   const THINK_ONLY = { expect: "session/prompt", notify: [chunk("hmm", "agent_thought_chunk")], reply: END };
@@ -1668,8 +1644,6 @@ describe("AgyAcpLanguageModel", () => {
   });
 
   it("finishes cleanly without emitting tool calls when agy fails bridge calls before parking them and answers", async () => {
-    // agy can advertise bridge tool_call updates and then reject them internally before ever
-    // requesting permission or calling the MCP bridge, recovering with a full text answer.
     const bridgeToolCall = (toolCallId: string, pathArg: string) =>
       toolUpdate({
         sessionUpdate: "tool_call",
@@ -1703,14 +1677,11 @@ describe("AgyAcpLanguageModel", () => {
     const firstHistory = [user("check a and b")];
     const first = await run(h, opts(firstHistory, { tools: [READ_TOOL] }));
 
-    // OpenCode must not see bogus client-executed tool-calls or a "tool-calls" finish reason,
-    // which would cause it to execute the abandoned tools and hit empty_reply on the next step.
     expect(errorsOf(first)).toHaveLength(0);
     expect(first.filter((p) => p.type === "tool-call")).toEqual([]);
     expect(textOf(first)).toBe("Here is the answer without tools.");
     expect(finishOf(first).finishReason.unified).toBe("stop");
 
-    // Unparked bridge calls must be cleaned out of live session state so they cannot leak into later turns.
     const live = h.deps.pool.get("ses-1")!;
     expect(live.turn).toBeUndefined();
     expect(live.pending.size).toBe(0);
@@ -1719,7 +1690,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(record?.interrupted).toBe(false);
     expect(record?.pendingTurn).toBeUndefined();
 
-    // A follow-up turn continues cleanly on the same agy session.
     const second = await run(
       h,
       opts(
@@ -1758,8 +1728,6 @@ describe("AgyAcpLanguageModel", () => {
       NEW,
       {
         expect: "session/prompt",
-        // Sibling t2 fails via a follow-up tool_call_update; sibling t3 arrives already failed
-        // on its initial tool_call with no follow-up update. Neither should stall valid sibling t1.
         notify: [
           bridgeToolCall("t2", "b"),
           toolUpdate({ sessionUpdate: "tool_call_update", toolCallId: "t2", status: "failed" }),
@@ -1823,7 +1791,6 @@ describe("AgyAcpLanguageModel", () => {
     const turn = await Effect.runPromise(live.startTurn([{ type: "text", text: "parallel" }]));
     await waitFor(() => turn.pendingBridgeParts.size === 2);
 
-    // Claim t2 before t1: t2 must wait behind t1 so OpenCode sees [t1, t2] in advertised order.
     const c2 = live.pending.claim("read", { path: "b" });
     expect(turn.queue).toEqual([]);
     const c1 = live.pending.claim("read", { path: "a" });
@@ -1873,7 +1840,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.recv("session/close")).toHaveLength(2);
   });
 
-  it("aborting a side call while LiveSession.create is in flight errors immediately and disposes the late session", async () => {
+  it("aborts a side call during startup and disposes the late session", async () => {
     let open!: () => void;
     const gate = new Promise<void>((resolve) => {
       open = resolve;
@@ -2162,7 +2129,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.starts()).toHaveLength(2);
   });
 
-  it("respawns transparently when the warm side process dies during openSession and bounds respawn to once", async () => {
+  it("respawns a warm side process that dies during session/new", async () => {
     const h = harness({
       runs: [
         [INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("One")], reply: END }, CLOSE, { expect: "session/new", exit: 1 }],
@@ -2176,9 +2143,10 @@ describe("AgyAcpLanguageModel", () => {
     expect(textOf(second)).toBe("Two");
     expect(finishOf(second).finishReason.unified).toBe("stop");
     expect(h.starts()).toHaveLength(2);
+  });
 
-    // Non-dead session/new JsonRpcError surfaces directly and keeps the warm process pooled.
-    const h2 = harness([
+  it("reports a session/new RPC error without evicting a healthy side process", async () => {
+    const h = harness([
       INIT,
       AUTH,
       NEW,
@@ -2189,33 +2157,34 @@ describe("AgyAcpLanguageModel", () => {
       { expect: "session/prompt", notify: [chunk("Still warm", "agent_message_chunk", "s2")], reply: END },
       CLOSE,
     ]);
-    expect(textOf(await run(h2, opts([user("one")], SIDE("title"))))).toBe("Ok");
-    const warm2 = h2.deps.pool.get(SIDE_POOL_KEY);
-    const failed = await run(h2, opts([user("two")], SIDE("title")));
+    expect(textOf(await run(h, opts([user("one")], SIDE("title"))))).toBe("Ok");
+    const warm = h.deps.pool.get(SIDE_POOL_KEY);
+    const failed = await run(h, opts([user("two")], SIDE("title")));
     expect(errorsOf(failed).map((e) => e.error.message)).toEqual(["bad session params"]);
-    expect(h2.starts()).toHaveLength(1);
-    expect(h2.deps.pool.get(SIDE_POOL_KEY)).toBe(warm2);
-    expect(warm2?.dead).toBe(false);
-    const afterRpcErr = await run(h2, opts([user("three")], SIDE("title")));
+    expect(h.starts()).toHaveLength(1);
+    expect(h.deps.pool.get(SIDE_POOL_KEY)).toBe(warm);
+    expect(warm?.dead).toBe(false);
+    const afterRpcErr = await run(h, opts([user("three")], SIDE("title")));
     expect(errorsOf(afterRpcErr)).toHaveLength(0);
     expect(textOf(afterRpcErr)).toBe("Still warm");
-    expect(h2.starts()).toHaveLength(1);
+    expect(h.starts()).toHaveLength(1);
+  });
 
-    // Respawn is strictly bounded to once even if the respawned warm process also dies during retry openSession.
-    const h3 = harness({
+  it("respawns at most once even if the replacement dies during a thinking-only retry", async () => {
+    const h = harness({
       runs: [
         [INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("One")], reply: END }, CLOSE, { expect: "session/new", exit: 1 }],
         [INIT, AUTH, { expect: "session/new", reply: { ...NEW.reply, sessionId: "s2" } }, { expect: "session/prompt", notify: [chunk("hmm", "agent_thought_chunk", "s2")], reply: END }, CLOSE, { expect: "session/new", exit: 1 }],
       ],
     });
-    expect(textOf(await run(h3, opts([user("one")], SIDE("title"))))).toBe("One");
-    const bounded = await run(h3, opts([user("two")], SIDE("title")));
+    expect(textOf(await run(h, opts([user("one")], SIDE("title"))))).toBe("One");
+    const bounded = await run(h, opts([user("two")], SIDE("title")));
     expect(errorsOf(bounded)).toHaveLength(1);
     expect(at(errorsOf(bounded)).error).toMatchObject({ code: "crash" });
-    expect(h3.starts()).toHaveLength(2);
+    expect(h.starts()).toHaveLength(2);
   });
 
-  it("evicts a timed-out warm side process during openSession without in-turn respawn and recovers on the next call", async () => {
+  it("evicts a side process on session/new timeout and recovers on the next call", async () => {
     const h = harness(
       {
         runs: [
@@ -2252,7 +2221,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.starts()).toHaveLength(2);
   });
 
-  it("evicts and transparently respawns when openSession hits EPIPE before child close", async () => {
+  it("respawns the side process when session/new hits EPIPE before child close", async () => {
     const h = harness({
       runs: [
         [INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("One")], reply: END }, CLOSE],
@@ -2351,7 +2320,6 @@ describe("AgyAcpLanguageModel", () => {
     });
     expect(textOf(await run(h, opts([user("one")], SIDE("title"))))).toBe("One");
     const warm = h.deps.pool.get(SIDE_POOL_KEY)!;
-    // Mark dead while still in the pool slot so the pre-acquire dead check runs.
     warm.dead = true;
     const second = await run(h, opts([user("two")], SIDE("title")));
     expect(errorsOf(second)).toHaveLength(0);
@@ -2359,7 +2327,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.starts()).toHaveLength(2);
   });
 
-  it("aborting a side call while openSession is in flight errors immediately and releases the wedged process", async () => {
+  it("aborts a side call during session/new and releases the wedged process", async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => unhandled.push(reason);
     process.on("unhandledRejection", onUnhandled);
@@ -2390,7 +2358,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(errorsOf(raced.parts).map((e) => e.error.message)).toEqual(["abort openSession"]);
     expect(h.deps.pool.get(SIDE_POOL_KEY)).toBeUndefined();
 
-    // Subsequent side call spawns a fresh process instead of reusing the wedged one.
     const recovered = await run(h, opts([user("next")], SIDE("title")));
     expect(errorsOf(recovered)).toHaveLength(0);
     expect(textOf(recovered)).toBe("Recovered");
@@ -2429,62 +2396,56 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.recv("session/close")).toHaveLength(2);
   });
 
-  it("cancels and cleans up mid-side-call reader.cancel(), reusing a compliant process and killing a wedged one", async () => {
-    // 1. Compliant agy settles on cancel: warm process is preserved.
-    {
-      const h = harness([
-        INIT,
-        AUTH,
-        NEW,
-        { expect: "session/prompt", notify: [chunk("partial")], waitCancel: true, reply: { stopReason: "cancelled" } },
-        CLOSE,
-        { expect: "session/new", reply: { ...NEW.reply, sessionId: "s2" } },
-        { expect: "session/prompt", notify: [chunk("after cancel", "agent_message_chunk", "s2")], reply: END },
-        CLOSE,
-      ]);
-      const { stream } = await h.model.doStream(opts([user("first")], SIDE("title")));
-      const reader = stream.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value.type === "text-delta") break;
-      }
-      await reader.cancel();
-      const next = await run(h, opts([user("second")], SIDE("title")));
-      expect(errorsOf(next)).toHaveLength(0);
-      expect(textOf(next)).toBe("after cancel");
-      expect(h.starts()).toHaveLength(1);
-      expect(h.recv("session/cancel")).toHaveLength(1);
-      expect(h.recv("session/close")).toHaveLength(2);
+  async function cancelStreamingSideCall(h: Harness) {
+    const { stream } = await h.model.doStream(opts([user("first")], SIDE("title")));
+    const reader = stream.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error("Expected a partial side reply before cancellation");
+      if (value.type === "text-delta") break;
     }
+    const warm = h.deps.pool.get(SIDE_POOL_KEY)!;
+    await reader.cancel();
+    return warm;
+  }
 
-    // 2. Wedged agy ignores cancel: cancel timeout kills it and the next side call respawns.
-    {
-      const h = harness(
-        {
-          runs: [
-            [INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("stuck")] }],
-            [INIT, AUTH, { expect: "session/new", reply: { ...NEW.reply, sessionId: "s2" } }, { expect: "session/prompt", notify: [chunk("fresh", "agent_message_chunk", "s2")], reply: END }, CLOSE],
-          ],
-        },
-        { deps: { cancelSettleTimeoutMs: 60 } },
-      );
-      const { stream } = await h.model.doStream(opts([user("first")], SIDE("title")));
-      const reader = stream.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value.type === "text-delta") break;
-      }
-      const firstWarm = h.deps.pool.get(SIDE_POOL_KEY)!;
-      await reader.cancel();
-      const next = await run(h, opts([user("second")], SIDE("title")));
-      expect(errorsOf(next)).toHaveLength(0);
-      expect(textOf(next)).toBe("fresh");
-      expect(firstWarm.dead).toBe(true);
-      expect(h.starts()).toHaveLength(2);
-      expect(h.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("did not settle"));
-    }
+  it("reuses the side process when agy settles after reader.cancel()", async () => {
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      { expect: "session/prompt", notify: [chunk("partial")], waitCancel: true, reply: { stopReason: "cancelled" } },
+      CLOSE,
+      { expect: "session/new", reply: { ...NEW.reply, sessionId: "s2" } },
+      { expect: "session/prompt", notify: [chunk("after cancel", "agent_message_chunk", "s2")], reply: END },
+      CLOSE,
+    ]);
+    await cancelStreamingSideCall(h);
+    const next = await run(h, opts([user("second")], SIDE("title")));
+    expect(errorsOf(next)).toHaveLength(0);
+    expect(textOf(next)).toBe("after cancel");
+    expect(h.starts()).toHaveLength(1);
+    expect(h.recv("session/cancel")).toHaveLength(1);
+    expect(h.recv("session/close")).toHaveLength(2);
+  });
+
+  it("replaces the side process when agy ignores cancellation", async () => {
+    const h = harness(
+      {
+        runs: [
+          [INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("stuck")] }],
+          [INIT, AUTH, { expect: "session/new", reply: { ...NEW.reply, sessionId: "s2" } }, { expect: "session/prompt", notify: [chunk("fresh", "agent_message_chunk", "s2")], reply: END }, CLOSE],
+        ],
+      },
+      { deps: { cancelSettleTimeoutMs: 60 } },
+    );
+    const firstWarm = await cancelStreamingSideCall(h);
+    const next = await run(h, opts([user("second")], SIDE("title")));
+    expect(errorsOf(next)).toHaveLength(0);
+    expect(textOf(next)).toBe("fresh");
+    expect(firstWarm.dead).toBe(true);
+    expect(h.starts()).toHaveLength(2);
+    expect(h.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("did not settle"));
   });
 
   it("aborts mid-side-call via abortSignal with a single cancel and preserves the warm process", async () => {
@@ -2535,7 +2496,6 @@ describe("AgyAcpLanguageModel", () => {
   });
 
   it("rejects every permission request unconditionally in a side call", async () => {
-    // 1. End-to-end bridge call_mcp_tool permission request is rejected without touching any bridge.
     const h = harness([
       INIT,
       AUTH,
@@ -2557,7 +2517,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.bridge("tools/call")).toHaveLength(0);
     expect(h.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("call_mcp_tool"));
 
-    // 2. Direct permissionHandler check: rejects even a valid tool-output read_file and falls back to cancelled when reject_once is absent.
     const warm = h.deps.pool.get(SIDE_POOL_KEY)!;
     const handler = warm.proc["permissionHandler"]!;
     vi.stubEnv("XDG_DATA_HOME", h.dir);
@@ -2591,7 +2550,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("(unknown)"));
   });
 
-  it("closeSession clears per-session state while keeping the process warm and is a no-op when no session is open", async () => {
+  it("closes the session once and clears its state without stopping the process", async () => {
     const h = harness([
       INIT,
       AUTH,
@@ -2603,7 +2562,6 @@ describe("AgyAcpLanguageModel", () => {
     const live = h.deps.pool.get("ses-1")!;
     live.callOrder.push("c1");
     live.deferBlocks([{ type: "text", text: "deferred" }]);
-    live.resumed = true;
     live.pending.expect({ callId: "p1", toolName: "read", input: {} });
     const claimed = live.pending.claim("read", {});
 
@@ -2612,18 +2570,16 @@ describe("AgyAcpLanguageModel", () => {
     expect(live.agySessionId).toBeUndefined();
     expect(live.currentModelId).toBeUndefined();
     expect(live.record).toBeUndefined();
-    expect(live.resumed).toBe(false);
     expect(live.callOrder).toEqual([]);
     expect(live.takeDeferredBlocks()).toEqual([]);
     expect(await claimed).toEqual({ text: CANCELLED_TEXT, isError: true });
     expect(h.recv("session/close")).toHaveLength(1);
 
-    // Calling closeSession again with no open session sends no extra session/close.
     await Effect.runPromise(live.close());
     expect(h.recv("session/close")).toHaveLength(1);
   });
 
-  it("primary_kind_keeps_the_session", async () => {
+  it("keeps the primary session open and records its history", async () => {
     const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("Hi")], reply: END }]);
     const parts = await run(
       h,
@@ -2659,7 +2615,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.recv("session/close")).toHaveLength(2);
   });
 
-  it("tos_error_message", async () => {
+  it("reports a terms-of-service suspension as a non-retryable 403", async () => {
     const h = harness([
       INIT,
       AUTH,
@@ -2793,7 +2749,6 @@ describe("AgyAcpLanguageModel", () => {
       inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
     };
 
-    // Subcase 1: system prompt changes mid-parked-turn.
     const claims = trackClaims();
     const h1 = harness({
       runs: [
@@ -2835,7 +2790,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(finishOf(p2).finishReason.unified).toBe("stop");
     expect(p2.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["done-1"]);
 
-    // Next turn after settle spawns a fresh process with the updated fingerprint.
     const p3 = await run(
       h1,
       opts(
@@ -2856,8 +2810,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(p3.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["done-2"]);
     expect((await savedRecord(h1)).agySessionId).toBe("s2");
 
-    // Subcase 2: offered tool removed mid-parked-turn; agy invoking the removed tool gets TOOL_REMOVED_TEXT immediately,
-    // and the next turn after settle spawns a fresh process with updated tools.
     const h2 = harness({
       runs: [
         [
@@ -2888,7 +2840,6 @@ describe("AgyAcpLanguageModel", () => {
     await waitFor(() => claims(live2.pending) >= 1);
     const disposeSpy2 = vi.spyOn(live2, "dispose");
 
-    // Remove WRITE_TOOL while t1 is parked; agy receives t1 result, then attempts write and gets TOOL_REMOVED_TEXT without parking.
     await run(
       h2,
       opts([user("edit b"), assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], {
@@ -2900,7 +2851,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(h2.starts()).toHaveLength(1);
     expect(bridgeTexts(h2)).toEqual(["file A", TOOL_REMOVED_TEXT]);
 
-    // Subcase 3: tools change mid-parked-turn, turn settles cleanly, and next turn spawns fresh process with new tools.
     const h3 = harness({
       runs: [
         [
@@ -3065,7 +3015,6 @@ describe("AgyAcpLanguageModel", () => {
   it("does not defer restart when auth or cwd changes mid-turn", async () => {
     const claims = trackClaims();
 
-    // Subcase 1: auth identity changes mid-turn.
     let currentAuth = { method: "gemini-api-key" as const, apiKey: "k1", identity: "id-1" };
     const hAuth = harness(
       {
@@ -3107,7 +3056,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(hAuth.starts()).toHaveLength(2);
     expect(a2.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["new-auth"]);
 
-    // Subcase 2: cwd changes mid-turn.
     const dir1 = mkdtempSync(path.join(os.tmpdir(), "agy-cwd-1-"));
     const dir2 = mkdtempSync(path.join(os.tmpdir(), "agy-cwd-2-"));
     let currentCwd = dir1;
@@ -3232,13 +3180,11 @@ describe("AgyAcpLanguageModel", () => {
       },
     ]);
 
-    // Turn 1: [READ_TOOL, WRITE_TOOL] -> t1 parks.
     const step1 = await run(h, opts([user("read a")], { tools: [READ_TOOL, WRITE_TOOL] }));
     expect(finishOf(step1).finishReason.unified).toBe("tool-calls");
     const live1 = h.deps.pool.get("ses-1")!;
     await waitFor(() => claims(live1.pending) >= 1);
 
-    // Turn 1 step 2: WRITE_TOOL temporarily removed -> deferred turn narrows activeTools to {"read"} and settles.
     const step2 = await run(
       h,
       opts([user("read a"), assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], { tools: [READ_TOOL] }),
@@ -3246,7 +3192,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(finishOf(step2).finishReason.unified).toBe("stop");
     expect(h.starts()).toHaveLength(1);
 
-    // Turn 2: [READ_TOOL, WRITE_TOOL] restored (same fingerprint as pooled live1) -> WRITE_TOOL must work again.
     const baseHistory: LanguageModelV3Message[] = [
       user("read a"),
       assistantCall("t1", { path: "a" }),
@@ -3284,13 +3229,11 @@ describe("AgyAcpLanguageModel", () => {
       },
     ]);
 
-    // Memory storage can commit synchronously, before the reader runs. Hold each
-    // commit until we observe the stream part so both busy checks are in-flight.
+    // In-memory storage can finish before the reader observes the first part.
     const commit = Latch.makeUnsafe();
     const save = h.deps.store.set.bind(h.deps.store);
     h.deps.store.set = (id, record) => Effect.andThen(commit.await, save(id, record));
 
-    // Step 1: stream until tool-calls pause; observe busy === true while streaming, false once parked.
     const { stream } = await h.model.doStream(opts([system("SYS-1"), user("read a")], { tools: [READ_TOOL] }));
     const reader = stream.getReader();
     const step1: LanguageModelV3StreamPart[] = [];
@@ -3310,7 +3253,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(live.busy).toBe(false);
     await waitFor(() => claims(live.pending) >= 1);
 
-    // Step 2: abort while auth() is in flight before reaching the deferred parked-turn path -> must NOT mutate parked.
     const ac = new AbortController();
     const origAuth = h.deps.auth;
     const setActiveSpy = vi.spyOn(live.bridge!, "setActiveTools");
@@ -3328,7 +3270,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(live.busy).toBe(false);
     h.deps.auth = origAuth;
 
-    // Step 3: resume deferred parked-turn path cleanly; observe busy === true while driving and false once settled.
     commit.closeUnsafe();
     const step3Stream = (
       await h.model.doStream(
@@ -3372,7 +3313,7 @@ describe("AgyAcpLanguageModel", () => {
     expect((await savedRecord(h)).agySessionId).toBe("s2");
   });
 
-  it("openSession clears stale toolCalls, callOrder, pending calls, and late results", async () => {
+  it("clears stale tool calls and late results before opening a new session", async () => {
     const h = harness([
       INIT,
       AUTH,
@@ -3421,7 +3362,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.deps.log).toHaveBeenCalledWith("warn", "agy-acp: rejected agy tool (unknown) (call t1)");
   });
 
-  it("openSession clears agySessionId, record, and resumed when newSession fails", async () => {
+  it("does not retain the previous session or history when session/new fails", async () => {
     const h = harness([
       INIT,
       AUTH,
@@ -3432,7 +3373,6 @@ describe("AgyAcpLanguageModel", () => {
     ]);
     await run(h, opts([user("first")]));
     const live = h.deps.pool.get("ses-1")!;
-    live.resumed = true;
     expect(live.agySessionId).toBe("s1");
     expect(live.currentModelId).toBe("m1");
     expect(live.record).toBeDefined();
@@ -3442,7 +3382,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(live.agySessionId).toBeUndefined();
     expect(live.currentModelId).toBeUndefined();
     expect(live.record).toBeUndefined();
-    expect(live.resumed).toBe(false);
 
     await Effect.runPromise(live.selectModel("claude-sonnet-4-6"));
     expect(live.config.session.modelId).toBe("claude-sonnet-4-6");
@@ -3490,7 +3429,7 @@ describe("AgyAcpLanguageModel", () => {
     expect((await savedRecord(h)).agySessionId).toBe("s2");
   });
 
-  it("idle_kill_closes_bridge_and_frees_slot", async () => {
+  it("closes the bridge and frees the process slot on idle timeout", async () => {
     const h = harness([INIT, AUTH, NEW, PROMPT_OK], {
       // Long enough that the session is still pooled after run() under coverage load.
       deps: { idleTimeoutMs: 1000, bridgeConnectTimeoutMs: 2000 },
@@ -3697,20 +3636,17 @@ describe("AgyAcpLanguageModel", () => {
     const live = h.deps.pool.get("ses-1")!;
     await waitFor(() => claims(live.pending) >= 1);
 
-    // Call 2 commits "steer 1" into live.record and defers it while t2 pauses the turn.
     const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer 1")];
     const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
     expect(errorsOf(second)).toEqual([]);
     expect(finishOf(second).finishReason.unified).toBe("tool-calls");
     await waitFor(() => claims(live.pending) >= 2);
 
-    // Call 3 hits a built-in violation while "steer 2" is unrecorded: "steer 1" survives, "steer 2" is not deferred.
     const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "file B"), user("steer 2")];
     const third = await run(h, opts(h3, { tools: [READ_TOOL] }));
     expect(errorsOf(third)).toHaveLength(1);
     expect(at(errorsOf(third)).error.message).toContain("run_command");
 
-    // Call 4 recovers via catch-up: "steer 1" is prepended in order ahead of the catch-up checkpoint.
     const h4 = [...h3, user("recover")];
     const fourth = await run(h, opts(h4, { tools: [READ_TOOL] }));
     expect(errorsOf(fourth)).toEqual([]);
@@ -3724,7 +3660,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(catchUpBlocks[1]).toContain("recover");
     expect(catchUpBlocks[1]).not.toContain("steer 1");
 
-    // Rewriting history ("changed") clears deferred blocks before opening a fresh agy session.
     live.deferBlocks([{ type: "text", text: "stale before rewrite" }]);
     const fifth = await run(h, opts([user("edited history")], { tools: [READ_TOOL] }));
     expect(errorsOf(fifth)).toEqual([]);
@@ -3732,7 +3667,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(live.takeDeferredBlocks()).toEqual([]);
     expect(promptTexts(h)[2]).toEqual(["edited history"]);
 
-    // dispose also clears deferred blocks.
     live.deferBlocks([{ type: "text", text: "before dispose" }]);
     await live.dispose();
     expect(live.takeDeferredBlocks()).toEqual([]);
@@ -3820,7 +3754,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(catchUpBlocks[1]).not.toContain("steer 1");
   });
 
-  it("clears deferred blocks on fresh session after process replacement", async () => {
+  it("resumes after restart and replays from the first deferred user message", async () => {
     const claims = trackClaims();
     const h = harness({
       runs: [
@@ -3854,8 +3788,6 @@ describe("AgyAcpLanguageModel", () => {
     expect((await savedRecord(h)).pendingTurn).toBe(true);
     expect((await savedRecord(h)).deliveredCount).toBe(3);
 
-    // Process dies while paused on tool-calls (pendingTurn: true) with deferred steering:
-    // resumes s1 to preserve prompt cache and replays catch-up from the deferred steering onward.
     await live.proc.dispose();
 
     const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "file B")];
@@ -3880,7 +3812,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(finalRecord?.deliveredCount).toBeUndefined();
   });
 
-  it("resumes an actually aborted turn across process restart when the aborted input is kept", async () => {
+  it("resumes after restart when the prompt retains the aborted input", async () => {
     const h = harness({
       runs: [
         [
@@ -3967,7 +3899,6 @@ describe("AgyAcpLanguageModel", () => {
     }
     if (mode === "restart") await h.deps.pool.get("ses-1")!.proc.dispose();
 
-    // User replaces aborted turn B with C: must open a new session instead of resuming s1 (which saw B).
     const hEdited = [
       ...h1,
       { role: "assistant" as const, content: [{ type: "text" as const, text: "a" }] },
@@ -3987,7 +3918,9 @@ describe("AgyAcpLanguageModel", () => {
     expect((await savedRecord(h)).agySessionId).toBe("s2");
   });
 
-  it("still recovers pendingTurn after aborting during a delayed session/resume", async () => {
+  it.each(["restored", "expired"])("recovers a pending tool result after aborting during session/resume (%s)", async (mode) => {
+    const restored = mode === "restored";
+    const sessionId = restored ? "s1" : "s2";
     const h = harness({
       runs: [
         [
@@ -4003,8 +3936,13 @@ describe("AgyAcpLanguageModel", () => {
         [
           INIT,
           AUTH,
-          { expect: "session/resume", delayMs: 120, reply: { models: NEW.reply.models } },
-          { expect: "session/prompt", notify: [chunk("recovered after retry")], reply: END },
+          {
+            expect: "session/resume",
+            delayMs: 120,
+            ...(restored ? { reply: { models: NEW.reply.models } } : { error: { code: -32002, message: "expired session" } }),
+          },
+          ...(restored ? [] : [{ ...NEW, reply: { ...NEW.reply, sessionId } }]),
+          { expect: "session/prompt", notify: [chunk("recovered after retry", "agent_message_chunk", sessionId)], reply: END },
         ],
       ],
     });
@@ -4014,21 +3952,23 @@ describe("AgyAcpLanguageModel", () => {
     await h.deps.pool.get("ses-1")!.proc.dispose();
 
     const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A")];
-    // First attempt aborts while session/resume is still in flight; pool retains the resumed session.
     const ac = new AbortController();
-    setTimeout(() => ac.abort(new Error("cancel during resume")), 25);
-    const aborted = await run(h, opts(h2, { tools: [READ_TOOL], abortSignal: ac.signal }));
-    expect(errorsOf(aborted)).toHaveLength(1);
+    const pending = run(h, opts(h2, { tools: [READ_TOOL], abortSignal: ac.signal }));
+    await waitFor(() => h.recv("session/resume").length === 1);
+    ac.abort(new Error("cancel during resume"));
+    expect(errorsOf(await pending).map(({ error }) => error.message)).toEqual(["cancel during resume"]);
 
-    // Retry with a tool-result-only delta gets the pooled resumed session (created === false)
-    // and must still send the catch-up prompt instead of silently emitting stop.
     const retried = await run(h, opts(h2, { tools: [READ_TOOL] }));
     expect(errorsOf(retried)).toEqual([]);
     expect(finishOf(retried).finishReason.unified).toBe("stop");
     expect(textOf(retried)).toBe("recovered after retry");
     expect(h.recv("session/resume")).toHaveLength(1);
+    expect(h.recv("session/new")).toHaveLength(restored ? 1 : 2);
     expect(h.recv("session/prompt")).toHaveLength(2);
-    expect(promptTexts(h)[1]![0]).toContain("file A");
+    const replay = promptTexts(h)[1]![0]!;
+    expect(replay).toContain("file A");
+    expect(replay.includes("read a")).toBe(!restored);
+    expect((await savedRecord(h)).agySessionId).toBe(sessionId);
   });
 
   it("falls back to full replay for legacy pendingTurn records lacking deliveredCount", async () => {
@@ -4055,7 +3995,6 @@ describe("AgyAcpLanguageModel", () => {
     const h1 = [user("read a")];
     await run(h, opts(h1, { tools: [READ_TOOL] }));
     const saved = await savedRecord(h);
-    // Seed a pre-upgrade pendingTurn record without deliveredCount.
     const { deliveredCount: _drop, ...legacy } = saved;
     await Effect.runPromise(h.deps.store.set("ses-1", legacy));
     await h.deps.pool.get("ses-1")!.proc.dispose();
@@ -4284,7 +4223,6 @@ describe("AgyAcpLanguageModel", () => {
     const live = h.deps.pool.get("ses-1")!;
     await waitFor(() => claims(live.pending) >= 1);
 
-    // Call 2 resolves t1, drains tool turn, starts follow-up turn for "steer 1", then detaches.
     const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer 1")];
     const { stream } = await h.model.doStream(opts(h2, { tools: [READ_TOOL] }));
     const reader = stream.getReader();
@@ -4295,7 +4233,6 @@ describe("AgyAcpLanguageModel", () => {
     }
     await reader.cancel();
 
-    // Call 3 reattaches with the same prompt: cancels the detached follow-up turn and sends "steer 1" once.
     const raced = await Promise.race([
       run(h, opts(h2, { tools: [READ_TOOL] })),
       new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 1000)),
@@ -4310,7 +4247,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(promptTexts(h)).toEqual([["read a"], ["steer 1"], ["steer 1"]]);
   });
 
-  it("preserves priorDeferred without losing or duplicating when detaching mid-follow-up turn", async () => {
+  it("delivers deferred steering once after detaching during the follow-up turn", async () => {
     const claims = trackClaims();
     for (const extraSteer of [false, true]) {
       const h = harness([
@@ -4377,7 +4314,7 @@ describe("AgyAcpLanguageModel", () => {
     }
   });
 
-  it("finishes draining resumed tool turn without cancelling when detaching mid-tool-text with priorDeferred", async () => {
+  it("finishes the tool turn before sending deferred steering when the reader detaches", async () => {
     const claims = trackClaims();
     const h = harness([
       INIT,
@@ -4406,7 +4343,6 @@ describe("AgyAcpLanguageModel", () => {
     await run(h, opts(h2, { tools: [READ_TOOL] }));
     await waitFor(() => claims(live.pending) >= 2);
 
-    // Call 3 resolves t2, receives "tool text", then detaches before the tool turn finishes settling.
     const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "file B")];
     const { stream } = await h.model.doStream(opts(h3, { tools: [READ_TOOL] }));
     const reader = stream.getReader();
@@ -4417,7 +4353,6 @@ describe("AgyAcpLanguageModel", () => {
     }
     await reader.cancel();
 
-    // Call 4 reattaches with decisionBlocks = []: must NOT cancel the tool turn, then sends "steer 1" once.
     const fourth = await run(h, opts(h3, { tools: [READ_TOOL] }));
     expect(errorsOf(fourth)).toEqual([]);
     expect(finishOf(fourth).finishReason.unified).toBe("stop");
@@ -4426,7 +4361,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(textOf(fourth)).toBe("steer reply");
   });
 
-  it("does not re-defer priorDeferred or cancel on later detach after a deferred follow-up turn yields tool-calls", async () => {
+  it("does not resend steering or cancel after the follow-up turn pauses for tools", async () => {
     const claims = trackClaims();
     const h = harness([
       INIT,
@@ -4456,7 +4391,6 @@ describe("AgyAcpLanguageModel", () => {
     await run(h, opts(h2, { tools: [READ_TOOL] }));
     await waitFor(() => claims(live.pending) >= 2);
 
-    // Call 3 drains t1/t2, sends "steer 1" in a follow-up turn, and pauses on t3 ("tool-calls").
     const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "file B")];
     const third = await run(h, opts(h3, { tools: [READ_TOOL] }));
     expect(errorsOf(third)).toEqual([]);
@@ -4464,7 +4398,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(live.takeDeferredBlocks()).toEqual([]);
     await waitFor(() => claims(live.pending) >= 3);
 
-    // Call 4 resolves t3, reads "after t3", and detaches before the turn finishes settling.
     const h4 = [...h3, assistantCall("t3", { path: "c" }), toolResult("t3", "file C")];
     const { stream } = await h.model.doStream(opts(h4, { tools: [READ_TOOL] }));
     const reader = stream.getReader();
@@ -4475,7 +4408,6 @@ describe("AgyAcpLanguageModel", () => {
     }
     await reader.cancel();
 
-    // Call 5 reattaches: must NOT cancel the settled-from-tool turn and must NOT resend "steer 1".
     const fifth = await run(h, opts(h4, { tools: [READ_TOOL] }));
     expect(errorsOf(fifth)).toEqual([]);
     expect(finishOf(fifth).finishReason.unified).toBe("stop");
@@ -4483,7 +4415,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(promptTexts(h)).toEqual([["read a"], ["steer 1"]]);
   });
 
-  it("preserves priorDeferred and lateResults when session/set_model rejects mid-step", async () => {
+  it("preserves deferred steering and late tool results when session/set_model rejects mid-step", async () => {
     const claims = trackClaims();
     const h = harness(
       [
@@ -4509,7 +4441,6 @@ describe("AgyAcpLanguageModel", () => {
     const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer 1")];
     const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
     expect(finishOf(second).finishReason.unified).toBe("tool-calls");
-    // Wait for t2 to soft-time-out so t2 becomes a late result when resolved in Call 3.
     await waitFor(() => bridgeTexts(h)[1] === STILL_RUNNING_TEXT);
 
     const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "late B"), user("steer 2")];
@@ -4518,7 +4449,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(errorsOf(third)).toHaveLength(1);
     expect(at(errorsOf(third)).error.message).toContain("unsupported model");
 
-    // Switching back to the valid model delivers lateResults, priorDeferred, and decisionBlocks once in order.
     const fourth = await run(h, opts(h3, { tools: [READ_TOOL] }));
     expect(errorsOf(fourth)).toEqual([]);
     expect(finishOf(fourth).finishReason.unified).toBe("stop");
@@ -4529,7 +4459,7 @@ describe("AgyAcpLanguageModel", () => {
     ]);
   });
 
-  it("aborts promptly when session/set_model stalls in runLocked or step without unhandled rejections", async () => {
+  it("aborts stalled model switches between turns or mid-step without unhandled rejections", async () => {
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => unhandled.push(reason);
     process.on("unhandledRejection", onUnhandled);
@@ -4537,7 +4467,6 @@ describe("AgyAcpLanguageModel", () => {
       process.off("unhandledRejection", onUnhandled);
     });
 
-    // 1. Stalled session/set_model in runLocked (between turns).
     {
       const h = harness([
         INIT,
@@ -4559,19 +4488,18 @@ describe("AgyAcpLanguageModel", () => {
         ).stream,
       );
       await waitFor(() => h.recv("session/set_model").length === 1);
-      ac.abort(new Error("abort runLocked switch"));
+      ac.abort(new Error("abort switch between turns"));
       const raced = await Promise.race([
         pending.then((parts) => ({ kind: "settled" as const, parts })),
         new Promise<{ kind: "hung" }>((resolve) => setTimeout(() => resolve({ kind: "hung" }), 80)),
       ]);
       expect(raced.kind).toBe("settled");
       if (raced.kind !== "settled") return;
-      expect(errorsOf(raced.parts).map((e) => e.error.message)).toEqual(["abort runLocked switch"]);
+      expect(errorsOf(raced.parts).map((e) => e.error.message)).toEqual(["abort switch between turns"]);
       await new Promise((r) => setTimeout(r, 150));
       expect(unhandled).toEqual([]);
     }
 
-    // 2. Stalled session/set_model in step() preserves priorDeferred and lateResults for recovery.
     {
       const claims = trackClaims();
       const h = harness(
@@ -4695,14 +4623,12 @@ describe("AgyAcpLanguageModel", () => {
     const live = h.deps.pool.get("ses-1")!;
     await waitFor(() => claims(live.pending) >= 1);
 
-    // Call 2 commits "steer 1" into live.record and defers it while t2a/t2b pause the turn.
     const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer 1")];
     const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
     expect(errorsOf(second)).toEqual([]);
     expect(finishOf(second).finishReason.unified).toBe("tool-calls");
     await waitFor(() => claims(live.pending) >= 3);
 
-    // Call 3 resolves only t2a and detaches mid-resumed-turn while waiting on t2b.
     const twoCalls: LanguageModelV3Message = {
       role: "assistant",
       content: [
@@ -4716,7 +4642,6 @@ describe("AgyAcpLanguageModel", () => {
     await waitFor(() => bridgeTexts(h).includes("file B1"));
     await reader.cancel();
 
-    // Call 4 reattaches with both tool results and the same "steer 2" message.
     const h4 = [...h2, twoCalls, toolResult("t2a", "file B1"), toolResult("t2b", "file B2"), user("steer 2")];
     const fourth = await run(h, opts(h4, { tools: [READ_TOOL] }));
     expect(errorsOf(fourth)).toEqual([]);
@@ -4766,7 +4691,6 @@ describe("AgyAcpLanguageModel", () => {
     await waitFor(() => bridgeTexts(h).includes("file A"));
     await reader.cancel();
 
-    // Next call replaces the prompt with a pure interruption without "stale steer".
     const h3 = [...h1, twoCalls, user("never mind")];
     const third = await run(h, opts(h3, { tools: [READ_TOOL] }));
     expect(errorsOf(third)).toEqual([]);
@@ -5235,7 +5159,6 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.deps.pool.get("ses-1")?.currentModelId).toBe("m1");
     expect(h.deps.pool.get("ses-1")?.config.session.modelId).toBe("m1");
 
-    // Verify temporary listener was unsubscribed and currentModelId remained "m1".
     const third = await run(
       h,
       opts([user("first"), { role: "assistant", content: [{ type: "text", text: "ok" }] }, user("third")]),
@@ -5344,7 +5267,7 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
   const textOf = (parts: LanguageModelV3StreamPart[]) =>
     parts.filter((p) => p.type === "text-delta").map((p) => p.delta);
 
-  it("cancel_ignored_by_agy_respawns_after_grace", async () => {
+  it("restarts and replays history if agy ignores session/cancel", async () => {
     const claims = trackClaims();
     const h = harness([INIT, AUTH, NEW, HANGING_TOOL], { deps: { cancelSettleTimeoutMs: 100 } });
     const history = [user("read a")];
@@ -5369,7 +5292,7 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
     expect(h.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("did not settle"));
   });
 
-  it("abort_while_waiting_on_cancelled_turn", async () => {
+  it("allows abort while waiting for a cancelled turn to settle", async () => {
     const claims = trackClaims();
     const h = harness([INIT, AUTH, NEW, HANGING_TOOL], { deps: { cancelSettleTimeoutMs: 60_000 } });
     const history = [user("read a")];
@@ -5393,7 +5316,7 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
     expect(h.recv("session/prompt")).toHaveLength(1);
   });
 
-  it("overlapping_streams_same_session_serialize", async () => {
+  it("serializes overlapping streams for one session", async () => {
     const h = harness([
       INIT,
       AUTH,
@@ -5442,7 +5365,7 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
     expect(h.starts()).toHaveLength(2);
   });
 
-  it("cancel_without_abort_keeps_lock_until_settled", async () => {
+  it("keeps the session locked if the reader cancels during startup", async () => {
     let open!: () => void;
     const gate = new Promise<void>((resolve) => {
       open = resolve;
@@ -5452,7 +5375,6 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
     const { stream } = await h.model.doStream(opts([user("a")]));
     await waitFor(() => ensurePlugin.mock.calls.length > 0);
     await stream.cancel();
-    // The cancelled step is still inside runLocked: the session must stay locked.
     const probe = lockSession(h.deps.pool, "ses-1", undefined);
     const state = await Promise.race([
       probe.then(() => "acquired"),
@@ -5465,7 +5387,7 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
     release!();
   });
 
-  it("different_sessions_stay_concurrent", async () => {
+  it("runs different sessions concurrently", async () => {
     const pool = new AgyProcessPool<LiveSession>();
     const store = new SessionStore(path.join(mkdtempSync(path.join(os.tmpdir(), "agy-lm-store-")), "s.json"));
     const a = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("A streaming")] }], { pool, store });
@@ -5477,7 +5399,6 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
       const { value } = await reader.read();
       if (value?.type === "text-delta") break;
     }
-    // A's step is still open (agy never replies); B on another session must not wait for it.
     const parts = await run(b, opts([user("B")], {}, "ses-B"));
     expect(textOf(parts)).toEqual(["B done"]);
     expect(finishOf(parts).finishReason.unified).toBe("stop");
@@ -5536,12 +5457,11 @@ describe("AgyAcpLanguageModel session/fork for OpenCode forked sessions", () => 
     expect(textOf(c1)).toBe("a2");
     expect(h.recv("session/fork")).toHaveLength(1);
     expect(paramsOf(h, "session/fork").sessionId).toBe("s-parent");
-    expect(h.recv("session/new")).toHaveLength(1); // parent only; child used session/fork
+    expect(h.recv("session/new")).toHaveLength(1);
     const childPrompt1 = paramsOf(h, "session/prompt", 1);
     expect(childPrompt1).toEqual({ sessionId: "s-child", prompt: [{ type: "text", text: "u2" }] });
     expect((await savedRecord(h, "ses-child")).agySessionId).toBe("s-child");
 
-    // Child turn 2 continues directly on s-child without re-forking.
     const c2 = await run(
       h,
       opts([system("SYS"), user("u1"), asst("a1"), user("u2"), asst("a2"), user("u3")], {
@@ -5578,7 +5498,6 @@ describe("AgyAcpLanguageModel session/fork for OpenCode forked sessions", () => 
     await run(h, opts([system("SYS"), user("u1")], {}, "ses-parent"));
     await run(h, opts([system("SYS"), user("u1"), asst("a1"), user("u2")], {}, "ses-parent"));
 
-    // Forked after u1/a1 (before u2): parent agy session already contains u2/a2 so must NOT fork.
     const branch = await run(
       h,
       opts([system("SYS"), user("u1"), asst("a1"), user("branch-q")], {
@@ -5597,7 +5516,6 @@ describe("AgyAcpLanguageModel session/fork for OpenCode forked sessions", () => 
   });
 
   it("falls back to session/new with full checkpoint replay when session/fork fails or is unsupported", async () => {
-    // 1. session/fork returns -32002 (expired/unknown parent session) -> fallback to session/new + replay
     const h1 = harness({
       runs: [
         [
@@ -5629,7 +5547,6 @@ describe("AgyAcpLanguageModel session/fork for OpenCode forked sessions", () => 
     expect(at(paramsOf(h1, "session/prompt", 1).prompt).text).toContain("<conversation-checkpoint>");
     expect(h1.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("session/fork failed"));
 
-    // 2. Older agy without sessionCapabilities.fork -> skips session/fork and replays cleanly
     const h2 = harness({
       runs: [
         [
@@ -5660,7 +5577,6 @@ describe("AgyAcpLanguageModel session/fork for OpenCode forked sessions", () => 
   });
 
   it("skips session/fork when parent fingerprint differs or parent has an in-flight turn", async () => {
-    // 1. Fingerprint mismatch (different system prompt) -> session/new + replay
     const h1 = harness({
       runs: [
         [
@@ -5687,7 +5603,6 @@ describe("AgyAcpLanguageModel session/fork for OpenCode forked sessions", () => 
     expect(textOf(c1)).toBe("a2");
     expect(h1.recv("session/fork")).toHaveLength(0);
 
-    // 2. Parent has an active in-flight turn -> child skips session/fork instead of racing
     const pool = new AgyProcessPool<LiveSession>();
     const store = new SessionStore(path.join(mkdtempSync(path.join(os.tmpdir(), "agy-fork-busy-")), "s.json"));
     const parent = harness(
@@ -5779,7 +5694,6 @@ describe("AgyAcpLanguageModel session/fork for compaction and generate side call
     await run(h, opts([system("Primary sys"), user("u1")], {}, "ses-1"));
     const beforeStore = await savedRecord(h);
 
-    // 1. Compaction spawns opencode-side, forks s-primary, sends only the compaction template, and closes the fork.
     const compact = await run(
       h,
       opts([system("Primary sys"), user("u1"), asst("a1"), user("Compact using template")], sideHeaders("compaction")),
@@ -5806,7 +5720,6 @@ describe("AgyAcpLanguageModel session/fork for compaction and generate side call
     expect(paramsOf(h, "session/close")).toEqual({ sessionId: "s-compact" });
     expect(await savedRecord(h)).toEqual(beforeStore);
 
-    // 2. ctx.session.generate reuses the same warm opencode-side process and forks s-primary with caller system prompt.
     const gen = await run(
       h,
       opts([system("Gen sys"), user("u1"), asst("a1"), user("Summarize status")], sideHeaders("generate")),
@@ -5842,7 +5755,6 @@ describe("AgyAcpLanguageModel session/fork for compaction and generate side call
           { expect: "session/new", reply: { sessionId: "s-fb-1", models: NEW.reply.models } },
           { expect: "session/prompt", notify: [chunk("thinking...", "agent_thought_chunk", "s-fb-1")], reply: END },
           CLOSE,
-          // Retry after empty reply must NOT call session/fork again.
           { expect: "session/new", reply: { sessionId: "s-fb-2", models: NEW.reply.models } },
           { expect: "session/prompt", notify: [chunk("Summary", "agent_message_chunk", "s-fb-2")], reply: END },
           CLOSE,
@@ -5858,7 +5770,7 @@ describe("AgyAcpLanguageModel session/fork for compaction and generate side call
     expect(errorsOf(compact)).toHaveLength(0);
     expect(textOf(compact)).toBe("Summary");
     expect(h.recv("session/fork")).toHaveLength(1);
-    expect(h.recv("session/new")).toHaveLength(3); // primary + s-fb-1 + s-fb-2
+    expect(h.recv("session/new")).toHaveLength(3);
     expect(at(paramsOf(h, "session/prompt", 1).prompt).text).toContain("<conversation-checkpoint>");
     expect(at(paramsOf(h, "session/prompt", 2).prompt).text).toContain("<conversation-checkpoint>");
     expect(h.recv("session/close").map((e) => e.message.params.sessionId)).toEqual(["s-fb-1", "s-fb-2"]);
@@ -5919,15 +5831,12 @@ describe("AgyAcpLanguageModel session/fork for compaction and generate side call
           [
             INIT_FORK,
             AUTH,
-            // 1. title call (even with matching prefix) -> session/new
             { expect: "session/new", reply: { sessionId: "s-title", models: NEW.reply.models } },
             { expect: "session/prompt", notify: [chunk("Title", "agent_message_chunk", "s-title")], reply: END },
             CLOSE,
-            // 2. standalone generate (prefix mismatch) -> session/new
             { expect: "session/new", reply: { sessionId: "s-standalone", models: NEW.reply.models } },
             { expect: "session/prompt", notify: [chunk("Standalone", "agent_message_chunk", "s-standalone")], reply: END },
             CLOSE,
-            // 3. compaction with pruned/mutated earlier message -> session/new
             { expect: "session/new", reply: { sessionId: "s-pruned", models: NEW.reply.models } },
             { expect: "session/prompt", notify: [chunk("Pruned", "agent_message_chunk", "s-pruned")], reply: END },
             CLOSE,
@@ -5935,7 +5844,6 @@ describe("AgyAcpLanguageModel session/fork for compaction and generate side call
           [
             INIT_FORK,
             AUTH,
-            // 4. compaction after auth changed -> new side process + session/new (not session/fork!)
             { expect: "session/new", reply: { sessionId: "s-auth2", models: NEW.reply.models } },
             { expect: "session/prompt", notify: [chunk("Auth2", "agent_message_chunk", "s-auth2")], reply: END },
             CLOSE,
@@ -5978,7 +5886,6 @@ describe("AgyAcpLanguageModel session/fork for compaction and generate side call
           { expect: "session/new", reply: { sessionId: "s-title", models: NEW.reply.models } },
           { expect: "session/prompt", notify: [chunk("T", "agent_message_chunk", "s-title")], reply: END },
           CLOSE,
-          // Warm side process exits right when session/fork arrives.
           { expect: "session/fork", exit: 1 },
         ],
         [

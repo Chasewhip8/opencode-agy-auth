@@ -25,7 +25,6 @@ const TOS_MARKER = "disabled in this account for violation of Terms of Service";
 const ACP_AUTH_REQUIRED_CODE = -32000;
 const JSONRPC_INVALID_PARAMS_CODE = -32602;
 
-/** Error with a known classification, raised by the provider itself. */
 export class AgyAcpError extends Error {
   constructor(
     readonly code: AgyErrorCode,
@@ -104,7 +103,6 @@ export function classifyAgyError(e: unknown): { code: AgyErrorCode; message: str
   return { code: "other", message: text };
 }
 
-/** Converts any failure into the Error value carried by an AI SDK `error` stream part. */
 export function toAgyError(e: unknown): AgyAcpError {
   const { code, message } = classifyAgyError(e);
   return e instanceof AgyAcpError ? e : new AgyAcpError(code, message);
@@ -146,7 +144,6 @@ function unitMs(unit: string): number {
   return 1_000;
 }
 
-/** Extracts retry delay and optional local reset time from quota or rate-limit text. */
 export function parseRetryAfter(text: string, nowMs = Date.now()): { retryAfterMs?: number; resetLocal?: string } {
   const iso = ISO_UTC_RE.exec(text);
   if (iso) {
@@ -202,12 +199,7 @@ function apiCallSpec(
   }
 }
 
-/**
- * Converts a failure into the Error emitted on an AI SDK `error` stream part.
- * Wraps remote API failures in `APICallError` so OpenCode's provider-error
- * classifier produces typed quota, rate-limit, auth, and prompt errors; keeps
- * local failures as `AgyAcpError`.
- */
+// OpenCode classifies remote failures by the HTTP status and body on APICallError.
 export function toStreamError(error: unknown, nowMs = Date.now()): Error {
   if (APICallError.isInstance(error)) return error;
   const agyError = toAgyError(error);

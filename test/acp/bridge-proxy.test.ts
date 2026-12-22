@@ -1,16 +1,24 @@
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { spawn } from "node:child_process";
 import { PendingTools } from "../../src/acp/mcp-bridge";
 import { startBridge } from "../fixtures/mcp-bridge";
 
-const proxy = path.resolve(__dirname, "../../agy-plugin/bridge-proxy.mts");
+let proxy: string;
 let cleanup: Array<() => Promise<void>> = [];
+
+beforeAll(() => {
+  const standalone = mkdtempSync(path.join(tmpdir(), "agy-standalone-"));
+  proxy = path.join(standalone, "bridge-proxy.mts");
+  copyFileSync(path.resolve(__dirname, "../../agy-plugin/bridge-proxy.mts"), proxy);
+  return () => rmSync(standalone, { recursive: true, force: true });
+});
 
 afterEach(async () => {
   for (const fn of cleanup.reverse()) await fn().catch(() => {});
@@ -26,7 +34,7 @@ function env(extra: Record<string, string>): Record<string, string> {
 }
 
 describe("bridge-proxy", () => {
-  it("proxy_round_trip", async () => {
+  it("runs the standalone proxy outside the package and returns a tool result", async () => {
     const claimed = Promise.withResolvers<string>();
     const pending = new PendingTools({ softTimeoutMs: null, onClaim: claimed.resolve });
     const { bridge } = await startBridge({
@@ -99,7 +107,7 @@ describe("bridge-proxy", () => {
     expect(child.exitCode).toBeNull();
   });
 
-  it("proxy_fails_without_bridge", async () => {
+  it("rejects initialization when the bridge is unreachable", async () => {
     const pending = new PendingTools({ softTimeoutMs: null });
     const { bridge, close } = await startBridge({ tools: [], pending });
     const { url, token } = bridge;
@@ -151,14 +159,6 @@ describe("bridge-proxy", () => {
     const code: number = await new Promise((r) => child.on("exit", (c) => r(c ?? -1)));
     expect(code).toBe(1);
     expect(out).toBe("");
-  });
-
-  it("proxy_has_no_package_imports", () => {
-    const src = readFileSync(proxy, "utf8");
-    const specs = [...src.matchAll(/(?:from\s+|import\s*\(?\s*)["']([^"']+)["']/g)].map((m) => m[1]!);
-    expect(specs.length).toBeGreaterThan(0);
-    for (const s of specs) expect(s.startsWith("node:")).toBe(true);
-    expect(src).not.toMatch(/require\(/);
   });
 
   it("serializes initialize handshake for pipelined burst without sleep", async () => {

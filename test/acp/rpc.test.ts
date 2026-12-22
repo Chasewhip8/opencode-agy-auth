@@ -44,13 +44,14 @@ describe("JsonRpcConnection", () => {
     ]);
   });
 
-  it("resolves request with result", async () => {
-    const { conn, written, send, tick } = setup();
-    const p = run(conn.request("m", { a: 1 }));
-    await tick();
+  it("accepts a reply delivered during the request write", async () => {
+    const { conn, output, written, send } = setup();
+    output.once("data", (chunk) => {
+      const { id } = JSON.parse(chunk.toString());
+      send({ jsonrpc: "2.0", id, result: { ok: true } });
+    });
+    await expect(run(conn.request("m", { a: 1 }))).resolves.toEqual({ ok: true });
     expect(written[0]).toMatchObject({ jsonrpc: "2.0", method: "m", params: { a: 1 } });
-    send({ jsonrpc: "2.0", id: written[0]?.id, result: { ok: true } });
-    await expect(p).resolves.toEqual({ ok: true });
   });
 
   it("rejects with JsonRpcError on error", async () => {
@@ -154,6 +155,18 @@ describe("JsonRpcConnection", () => {
     expect(got).toEqual([]);
   });
 
+  it("delivers notifications to later subscribers when one throws", () => {
+    const { conn, send } = setup();
+    const got: unknown[] = [];
+    conn.onNotification("update", () => {
+      throw new Error("faulty subscriber");
+    });
+    conn.onNotification("update", (value) => got.push(value));
+    send({ method: "update", params: "first" });
+    send({ method: "update", params: "second" });
+    expect(got).toEqual(["first", "second"]);
+  });
+
   it("answers inbound requests via handler, unknown method -32601, throwing handler -32603", async () => {
     const { conn, written, send, tick } = setup();
     conn.onRequest("ping", async (p) => ({ pong: p && typeof p === "object" && "x" in p ? p.x : null }));
@@ -235,7 +248,7 @@ describe("fake-acp-agent fixture", () => {
     const log = path.join(dir, "log.ndjson");
     writeFileSync(scenario, JSON.stringify([{ expect: "initialize", reply: { protocolVersion: 1 } }]));
     const child = spawn(process.execPath, [path.resolve("test/fixtures/fake-acp-agent.mjs")], {
-      env: { ...process.env, FAKE_ACP_SCENARIO: scenario, FAKE_ACP_LOG: log },
+      env: { FAKE_ACP_SCENARIO: scenario, FAKE_ACP_LOG: log },
       stdio: ["pipe", "pipe", "inherit"],
     });
     const conn = new JsonRpcConnection(child.stdout, child.stdin);

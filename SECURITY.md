@@ -1,17 +1,5 @@
-# Security Policy
+# Private security reports
 
-## Supported Versions
+Report security issues privately to the fork maintainer, not in a public issue. Use GitHub's **Report a vulnerability** if available.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| >= 0.1  | :white_check_mark: |
-
-## Reporting a Vulnerability
-
-If you discover a security vulnerability within `opencode-agy-auth`, please do not open a public issue.
-Instead, report security concerns responsibly:
-
-1. Use GitHub Private Vulnerability Reporting on this repository.
-2. Provide detailed steps to reproduce the issue, including environment details and impact assessment.
-
-We take security seriously and will review and respond to reports promptly.
+Include the commit, OpenCode and `agy` versions, impact and a minimal reproduction. Do not attach raw debug logs: ACP traffic can include prompts, file contents and tool output.

@@ -5,6 +5,7 @@ import { AGY_ACP_PROVIDER_ID, CANCEL_SETTLE_TIMEOUT_MS, FORK_HEADER, KIND_HEADER
 import { flagContextToolErrors } from "./context-hook";
 import type { AgyAcpDeps, LiveSession, LiveTurn } from "./live-session";
 import { takeSession } from "./session-lock";
+import { interruptRecord } from "./session-sync";
 
 const provider = { providerID: AGY_ACP_PROVIDER_ID };
 const isSessionID = Schema.is(SessionID);
@@ -15,8 +16,6 @@ export function sessionInfo(ctx: Plugin.Context, sessionID: string) {
     : Effect.succeed(undefined);
 }
 
-// A tool call can leave a prompt parked between two SDK requests. Only cancel
-// that exact turn, never one which has resumed or replaced it in the meantime.
 const cancelParked = Effect.fnUntraced(function* (
   deps: AgyAcpDeps, id: string, live: LiveSession, turn: LiveTurn,
 ) {
@@ -31,8 +30,7 @@ const cancelParked = Effect.fnUntraced(function* (
   if (deps.pool.get(id) !== live || live.turn !== turn) return;
   live.turn = undefined;
   if (live.record) {
-    const { pendingTurn, deliveredCount, submittedHashes, ...rest } = live.record;
-    const record = { ...rest, interrupted: true, updatedAt: Date.now() };
+    const record = interruptRecord(live.record.agySessionId, live.record.fingerprint, live.record);
     live.record = record;
     yield* deps.store.set(id, record).pipe(Effect.ignore);
   }

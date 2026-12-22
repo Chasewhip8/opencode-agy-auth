@@ -10,12 +10,10 @@ import type { ResolvedAuth } from "./register-auth";
 export const AGY_ACP_PROVIDER_NAME = "Antigravity CLI (ACP)";
 export const DEFAULT_CONTEXT_LIMIT = 1_048_576;
 export type { PersistedModel } from "./model-variants";
-export type PriceSource = "google" | "google-vertex" | undefined;
 
-/** The bundled placeholder sits beside dist/index.js; source checkouts use the .ts sibling. */
-export function placeholderPackage(base: string = import.meta.url): string {
-  const js = new URL("./sdk-placeholder.js", base);
-  const url = existsSync(fileURLToPath(js)) ? js : new URL("./sdk-placeholder.ts", base);
+function placeholderPackage(): string {
+  const js = new URL("./sdk-placeholder.js", import.meta.url);
+  const url = existsSync(fileURLToPath(js)) ? js : new URL("./sdk-placeholder.ts", import.meta.url);
   return `aisdk:${url.href}`;
 }
 
@@ -35,7 +33,6 @@ export function sameModels(a: readonly PersistedModel[], b: readonly PersistedMo
   });
 }
 
-/** A non-empty discovery retires omitted models for this account. An empty list clears the inventory. */
 export function normalizeModels(
   incoming: readonly AcpModelInfo[],
   previous: readonly PersistedModel[],
@@ -99,8 +96,7 @@ function applyModel(
   }
 
   const { levels, preferred } = model.thinking;
-  // OpenCode has one limit per model. The picker hint alone doesn't route
-  // unqualified requests, so the model also needs the preferred wire ID.
+  // OpenCode exposes one context limit for all levels.
   draft.limit.context = Math.min(...levels.map(({ model }) => model.contextLimit ?? DEFAULT_CONTEXT_LIMIT));
   draft.variants = levels.map(({ id, model }) => ({
     id: Model.VariantID.make(id),
@@ -110,12 +106,19 @@ function applyModel(
   draft.settings = { ...draft.settings, agyModelId: preferred.model.modelId };
 }
 
-/** Publish source definitions before OpenCode applies model transforms such as Claude context caps. */
+type CatalogSource = Pick<ResolvedAuth, "method" | "connection"> & {
+  models: readonly PersistedModel[];
+};
+
+function priceSource(method: ResolvedAuth["method"] | undefined) {
+  if (method === "gemini-api-key") return "google";
+  if (method === "agent-platform") return "google-vertex";
+  return undefined;
+}
+
 export const registerCatalog = Effect.fn("agy.registerCatalog")(function* (
   ctx: Plugin.Context,
-  models: () => readonly PersistedModel[],
-  priceSource: () => PriceSource,
-  connection?: () => ResolvedAuth["connection"],
+  readAccount: () => CatalogSource | undefined,
 ) {
   const pkg = placeholderPackage();
   const id = Provider.ID.make(AGY_ACP_PROVIDER_ID);
@@ -123,8 +126,9 @@ export const registerCatalog = Effect.fn("agy.registerCatalog")(function* (
     const existing = editor.get(id);
     const provider = existing?.provider ?? Provider.Info.empty(id);
     const cache = provider.settings?.cache;
-    const catalog = catalogModels(models());
-    const sourceConnection = connection?.();
+    const account = readAccount();
+    const catalog = catalogModels(account?.models ?? []);
+    const sourceConnection = account?.connection;
     editor.add({
       info: {
         ...provider,
@@ -134,11 +138,10 @@ export const registerCatalog = Effect.fn("agy.registerCatalog")(function* (
         // agy embeds a per-session Conversation ID, so warming a throwaway fork misses the cache.
         settings: { ...provider.settings, cache: { ...cache, warming: cache?.warming ?? false } },
       },
-      // Preserve customizations on current IDs, not another account's inventory.
       models: existing ? [...existing.models.values()].filter((model) => catalog.has(model.id)) : [],
       ...(sourceConnection && { sourceConnection }),
     });
-    const source = priceSource();
+    const source = priceSource(account?.method);
     const upstream = source ? editor.get(source)?.models : undefined;
     for (const model of catalog.values()) {
       let cost = upstream?.get(model.modelId)?.cost;

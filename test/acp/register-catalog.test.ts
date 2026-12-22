@@ -11,9 +11,9 @@ import {
   registerCatalog,
   sameModels,
   type PersistedModel,
-  type PriceSource,
 } from "../../src/acp/register-catalog";
 import { createGoogleAgyAcp } from "../../src/acp/sdk-placeholder";
+import type { ResolvedAuth } from "../../src/acp/register-auth";
 
 const id = Provider.ID.make(AGY_ACP_PROVIDER_ID);
 const zeroCost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }];
@@ -56,13 +56,11 @@ describe("discovery snapshots", () => {
   });
 });
 
-// Rebuild the source inventory with OpenCode's default records and validate the
-// submitted definitions with its schemas, before host model transforms run.
 function render(
   models: readonly PersistedModel[],
   options: {
     existing?: ProviderRecord;
-    source?: PriceSource;
+    method?: ResolvedAuth["method"];
     upstream?: ProviderRecord;
     connection?: ProviderRecord["sourceConnection"];
   } = {},
@@ -97,7 +95,9 @@ function render(
     return { dispose: Effect.void };
   });
   const ctx = { provider: { transform } } as Plugin.Context;
-  const register = registerCatalog(ctx, () => models, () => options.source, () => options.connection);
+  const register = registerCatalog(ctx, () => ({
+    models, method: options.method ?? "oauth-personal", connection: options.connection,
+  }));
   Effect.runSync(Effect.scoped(register));
   return { provider: provider!, models: definitions, ...(sourceConnection && { sourceConnection }) };
 }
@@ -211,7 +211,8 @@ describe("OpenCode provider transform", () => {
     expect(plain.experimental).not.toHaveProperty("defaultVariant");
   });
 
-  it.each(["google", "google-vertex"] as const)("copies billed tiers from %s but never charges OAuth", (source) => {
+  const billing = [["gemini-api-key", "google"], ["agent-platform", "google-vertex"]] as const;
+  it.each(billing)("uses %s pricing from %s but never charges OAuth", (method, source) => {
     const provider = Provider.Info.empty(Provider.ID.make(source));
     const model = Model.Info.default(provider.id, Model.ID.make("gemini-pro"));
     const cost = Schema.decodeUnknownSync(Schema.Array(Model.Cost))([
@@ -220,7 +221,7 @@ describe("OpenCode provider transform", () => {
     ]);
     const upstream = { provider, models: new Map([[model.id, { ...model, cost }]]) };
     const models = [{ modelId: "gemini-pro-high" }, { modelId: "missing" }];
-    const billed = render(models, { source, upstream });
+    const billed = render(models, { method, upstream });
     const actual = billed.models.get("gemini-pro")!.cost;
     expect(actual).toEqual(cost);
     expect(actual[0]!.cache).not.toBe(cost[0]!.cache);
@@ -230,6 +231,6 @@ describe("OpenCode provider transform", () => {
 
     const concrete = Model.Info.default(provider.id, Model.ID.make("gemini-pro-high"));
     const byWireId = { provider, models: new Map([[concrete.id, { ...concrete, cost }]]) };
-    expect(render(models, { source, upstream: byWireId }).models.get("gemini-pro")?.cost).toEqual(cost);
+    expect(render(models, { method, upstream: byWireId }).models.get("gemini-pro")?.cost).toEqual(cost);
   });
 });

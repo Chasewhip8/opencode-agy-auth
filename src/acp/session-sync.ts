@@ -6,33 +6,48 @@ import type {
   LanguageModelV3ToolResultOutput,
   LanguageModelV3ToolResultPart,
 } from "@ai-sdk/provider";
-import type { Effect } from "effect";
-import { AGY_ACP_PROVIDER_ID, MAX_PROMPT_BYTES } from "./constants";
+import { type Effect, Schema } from "effect";
+import { AGY_ACP_PROVIDER_ID, BRIDGE_SERVER_NAME, BRIDGE_TOOL_NAME, MAX_PROMPT_BYTES } from "./constants";
 import type { BridgeToolDef, ToolImage, ToolOutcome } from "./mcp-bridge";
 import { toolSignature } from "./tool-signature";
 import type { AcpContentBlock } from "./process";
 
-export interface SessionRecord {
-  agySessionId: string;
-  fingerprint: string;
-  /** Non-secret `method:identity` tag so side-call forks never cross credentials. */
-  authKey?: string;
-  messageHashes: string[];
-  interrupted: boolean;
-  /**
-   * When `interrupted` is true, the non-system message hashes already submitted to agy
-   * before interruption. Resuming requires these hashes to match a prefix of the new prompt
-   * so edited/rewound interrupted turns fall back to `session/new` instead of keeping discarded history.
-   */
-  submittedHashes?: string[];
-  pendingTurn?: boolean;
-  /**
-   * When `pendingTurn` is true, the number of leading entries in `messageHashes` already
-   * delivered to agy (equals `messageHashes.length` when no trailing user steering was
-   * deferred in memory). Legacy records without this field are not resumed across restarts.
-   */
-  deliveredCount?: number;
-  updatedAt: number;
+const Hashes = Schema.mutable(Schema.Array(Schema.String));
+export const SessionRecord = Schema.Struct({
+  agySessionId: Schema.NonEmptyString,
+  fingerprint: Schema.String,
+  authKey: Schema.optionalKey(Schema.String),
+  messageHashes: Hashes,
+  interrupted: Schema.Boolean,
+  submittedHashes: Schema.optionalKey(Hashes),
+  pendingTurn: Schema.optionalKey(Schema.Boolean),
+  deliveredCount: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  updatedAt: Schema.Finite,
+}).check(Schema.makeFilter(({ interrupted, pendingTurn, deliveredCount, messageHashes }) =>
+  pendingTurn
+    ? !interrupted && (deliveredCount === undefined || deliveredCount <= messageHashes.length)
+    : deliveredCount === undefined,
+));
+export type SessionRecord = typeof SessionRecord.Type;
+
+export function interruptRecord(
+  agySessionId: string,
+  fingerprint: string,
+  previous: SessionRecord | undefined,
+  submittedHashes?: string[],
+): SessionRecord {
+  const messageHashes = previous?.messageHashes ?? [];
+  // Deferred input lives only in the warm process. A restart must replay it.
+  const hasUnsentInput = previous?.deliveredCount !== undefined && previous.deliveredCount < messageHashes.length;
+  return {
+    agySessionId,
+    fingerprint,
+    ...(previous?.authKey !== undefined && { authKey: previous.authKey }),
+    messageHashes,
+    interrupted: true,
+    ...(!hasUnsentInput && submittedHashes?.length && { submittedHashes }),
+    updatedAt: Date.now(),
+  };
 }
 
 export const SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -99,8 +114,7 @@ function matchesPrefix(hashes: string[], messages: LanguageModelV3Message[]): bo
   return hashes.length <= messages.length && hashes.every((hash, i) => {
     const message = messages[i]!;
     if (hashMessage(message) === hash) return true;
-    // 1.6.1 hashed the original parts, including reasoning and text boundaries.
-    // A legacy hash can only be recovered from that exact canonical input.
+    // 1.6.1 included reasoning and text boundaries.
     return sha256(canonicalJson({ role: message.role, content: message.content })) === hash;
   });
 }
@@ -141,9 +155,9 @@ export function renderToolIndex(tools: BridgeToolDef[]): string {
     return first ? `- ${sig}: ${first}` : `- ${sig}`;
   });
   return [
-    "OpenCode tools are available through the call_mcp_tool built-in with ServerName opencode-bridge_bridge. " +
+    `OpenCode tools are available through the ${BRIDGE_TOOL_NAME} built-in with ServerName ${BRIDGE_SERVER_NAME}. ` +
       "Pass the tool arguments in Arguments, following each signature below (? marks optional; [T] is an array of T). " +
-      "Read files with the OpenCode read tool through call_mcp_tool; agy built-in read_file is disabled. " +
+      `Read files with the OpenCode read tool through ${BRIDGE_TOOL_NAME}; agy built-in read_file is disabled. ` +
       "Available tools:",
     ...lines,
   ].join("\n");
@@ -157,13 +171,12 @@ function base64Of(data: unknown): string {
   return data instanceof Uint8Array ? Buffer.from(data).toString("base64") : String(data);
 }
 
-/** Embedded resources need a URI; agy only uses it as a label when the blob is inline. */
+// agy requires a URI even for inline blobs.
 function attachmentUri(p: LanguageModelV3FilePart): string {
   const name = typeof p.filename === "string" && p.filename.trim() !== "" ? p.filename.trim() : "attachment";
   return `file:///attachments/${encodeURIComponent(name)}`;
 }
 
-/** agy 1.5.27+ reads audio inline and video or PDF as embedded resources. */
 function fileBlock(p: LanguageModelV3FilePart): AcpContentBlock {
   const mediaType: string = typeof p.mediaType === "string" ? p.mediaType : "";
   const kind = mediaType.startsWith("image/")
@@ -237,7 +250,6 @@ type ToolContentPart = Extract<LanguageModelV3ToolResultOutput, { type: "content
 // Older tool results can retain the AI SDK's pre-v3 "media" tag in history.
 type LegacyMedia = { type: "media"; mediaType: string; data: string; filename?: string };
 
-/** Keeps inline images for agy; other attachments become short text notes. */
 function contentOutcome(parts: (ToolContentPart | LegacyMedia)[], failed = false): ToolOutcome {
   const lines: string[] = [];
   const images: ToolImage[] = [];
@@ -257,7 +269,7 @@ const CHECKPOINT_OPEN = "<conversation-checkpoint>\n";
 const CHECKPOINT_CLOSE = "\n</conversation-checkpoint>";
 const ENTRY_SEP = "\n\n";
 const CHECKPOINT_WRAPPER_BYTES = Buffer.byteLength(CHECKPOINT_OPEN + CHECKPOINT_CLOSE, "utf8");
-const TOOL_OUTPUT_TIERS = [4_000, 1_000] as const;
+const TOOL_OUTPUT_TIERS = [4_000, 1_000, "omit"] as const;
 const TOOL_CALL_INPUT_CAP = 2_000;
 
 type AssistantPart =
@@ -361,18 +373,12 @@ function joinedBytes(items: string[]): number {
   return total;
 }
 
-function updateEntry(entries: CheckpointEntry[], rendered: string[], idx: number, total: number): number {
-  const next = renderEntry(entries[idx]!);
-  const delta = byteLen(next) - byteLen(rendered[idx]!);
-  rendered[idx] = next;
-  return total + delta;
-}
-
 function omissionMarker(count: number): string {
   return `[${count} earlier message${count === 1 ? "" : "s"} omitted]`;
 }
 
-function packTail(rendered: string[], start: number, budget: number, pinnedFirst?: string): string[] | undefined {
+function packTail(rendered: string[], budget: number, pinnedFirst?: string): string[] | undefined {
+  const start = pinnedFirst === undefined ? 0 : 1;
   const maxDropped = rendered.length - start;
   const sep = ENTRY_SEP.length;
   const head = pinnedFirst !== undefined ? [pinnedFirst] : [];
@@ -395,67 +401,55 @@ function packTail(rendered: string[], start: number, budget: number, pinnedFirst
   return [...head, omissionMarker(maxDropped - tail.length), ...tail];
 }
 
-export function renderCheckpoint(messages: LanguageModelV3Message[], maxBytes: number = MAX_PROMPT_BYTES): string {
-  const entries = toEntries(messages);
+function* compactToolsOldestFirst(entries: CheckpointEntry[]) {
+  for (const cap of TOOL_OUTPUT_TIERS) {
+    for (const [i, entry] of entries.entries()) {
+      if (entry.kind !== "tool") continue;
+      const body = cap === "omit"
+        ? `[tool output omitted: ${entry.rawBytes} bytes]`
+        : truncateHeadTail(entry.body, cap);
+      if (byteLen(body) >= byteLen(entry.body)) continue;
+      entry.body = body;
+      yield i;
+    }
+  }
+  for (const [i, entry] of entries.entries()) {
+    if (entry.kind !== "assistant") continue;
+    for (const part of entry.parts) {
+      if (part.kind !== "tool-call" || byteLen(part.input) <= TOOL_CALL_INPUT_CAP) continue;
+      part.input = truncateHeadTail(part.input, TOOL_CALL_INPUT_CAP, " ");
+      yield i;
+    }
+  }
+}
+
+function fitCheckpoint(entries: CheckpointEntry[], budget: number): string {
   const rendered = entries.map(renderEntry);
   let total = joinedBytes(rendered);
-  const bodyBudget = maxBytes - CHECKPOINT_WRAPPER_BYTES;
-  if (bodyBudget < 0) {
-    return sliceHeadUtf8(`${CHECKPOINT_OPEN}${rendered.join(ENTRY_SEP)}${CHECKPOINT_CLOSE}`, maxBytes);
-  }
-  if (total <= bodyBudget) {
-    return `${CHECKPOINT_OPEN}${rendered.join(ENTRY_SEP)}${CHECKPOINT_CLOSE}`;
-  }
-
-  // Stage 1: shrink tool outputs oldest-first (4 KB -> 1 KB -> one-line stub).
-  for (const cap of TOOL_OUTPUT_TIERS) {
-    for (let i = 0; i < entries.length && total > bodyBudget; i++) {
-      const e = entries[i]!;
-      if (e.kind !== "tool" || byteLen(e.body) <= cap) continue;
-      e.body = truncateHeadTail(e.body, cap);
-      total = updateEntry(entries, rendered, i, total);
-    }
-  }
-  for (let i = 0; i < entries.length && total > bodyBudget; i++) {
-    const e = entries[i]!;
-    if (e.kind !== "tool") continue;
-    const stub = `[tool output omitted: ${e.rawBytes} bytes]`;
-    if (byteLen(stub) < byteLen(e.body)) {
-      e.body = stub;
-      total = updateEntry(entries, rendered, i, total);
-    }
+  if (total <= budget) return rendered.join(ENTRY_SEP);
+  for (const i of compactToolsOldestFirst(entries)) {
+    const next = renderEntry(entries[i]!);
+    total += byteLen(next) - byteLen(rendered[i]!);
+    rendered[i] = next;
+    if (total <= budget) return rendered.join(ENTRY_SEP);
   }
 
-  // Stage 2: cap oversized tool-call JSON payloads oldest-first.
-  for (let i = 0; i < entries.length && total > bodyBudget; i++) {
-    const e = entries[i]!;
-    if (e.kind !== "assistant") continue;
-    for (const p of e.parts) {
-      if (total <= bodyBudget) break;
-      if (p.kind !== "tool-call" || byteLen(p.input) <= TOOL_CALL_INPUT_CAP) continue;
-      p.input = truncateHeadTail(p.input, TOOL_CALL_INPUT_CAP, " ");
-      total = updateEntry(entries, rendered, i, total);
-    }
-  }
+  const canPinFirst = entries.length > 1 && entries[0]?.kind === "user" && byteLen(rendered[0]!) <= budget / 4;
+  const pinned = canPinFirst ? packTail(rendered, budget, rendered[0]) : undefined;
+  const packed = pinned ?? packTail(rendered, budget);
+  if (packed) return packed.join(ENTRY_SEP);
 
-  if (total <= bodyBudget) {
-    return `${CHECKPOINT_OPEN}${rendered.join(ENTRY_SEP)}${CHECKPOINT_CLOSE}`;
-  }
-
-  // Stage 3: evict oldest entries while preserving a small initial user prompt and newest entries.
-  const canPinFirst =
-    entries.length > 1 && entries[0]!.kind === "user" && byteLen(rendered[0]!) <= Math.floor(bodyBudget / 4);
-  const packed =
-    (canPinFirst ? packTail(rendered, 1, bodyBudget, rendered[0]!) : undefined) ??
-    packTail(rendered, 0, bodyBudget);
-  if (packed) {
-    return `${CHECKPOINT_OPEN}${packed.join(ENTRY_SEP)}${CHECKPOINT_CLOSE}`;
-  }
-
-  // Stage 4: hard UTF-8 byte clamp on the last entry when even it exceeds the budget.
-  const last = rendered[rendered.length - 1] ?? "";
+  const last = rendered.at(-1) ?? "";
   const fallback = rendered.length > 1 ? `${omissionMarker(rendered.length - 1)}${ENTRY_SEP}${last}` : last;
-  return `${CHECKPOINT_OPEN}${truncateHeadTail(fallback, bodyBudget)}${CHECKPOINT_CLOSE}`;
+  return truncateHeadTail(fallback, budget);
+}
+
+export function renderCheckpoint(messages: LanguageModelV3Message[], maxBytes: number = MAX_PROMPT_BYTES): string {
+  const entries = toEntries(messages);
+  const budget = maxBytes - CHECKPOINT_WRAPPER_BYTES;
+  const body = budget < 0 ? entries.map(renderEntry).join(ENTRY_SEP) : fitCheckpoint(entries, budget);
+  const checkpoint = `${CHECKPOINT_OPEN}${body}${CHECKPOINT_CLOSE}`;
+  return budget < 0 ? sliceHeadUtf8(checkpoint, maxBytes) : checkpoint;
 }
 
 export type SyncDecision =
@@ -464,7 +458,6 @@ export type SyncDecision =
       kind: "continue";
       blocks: AcpContentBlock[];
       toolResults: Array<{ toolCallId: string; outcome: ToolOutcome }>;
-      aborted?: boolean;
       abortedBlocks?: AcpContentBlock[];
     };
 
@@ -486,7 +479,6 @@ function textBlocksBytes(blocks: AcpContentBlock[]): number {
   return total;
 }
 
-/** Checkpoint of everything but a trailing user message, which is appended as normal blocks. */
 function historyBlocks(msgs: LanguageModelV3Message[], maxBytes: number = MAX_PROMPT_BYTES): AcpContentBlock[] {
   const last = msgs[msgs.length - 1];
   if (msgs.length === 1 && last?.role === "user") return userBlocks(last);
@@ -550,18 +542,16 @@ export function canResumeSession(
 ): boolean {
   if (!record || record.messageHashes.length === 0) return false;
   const msgs = prompt.filter((m) => m.role !== "system");
-  const hashes = record.messageHashes;
   if (!matchesHistory(record, msgs, fingerprint)) return false;
-  if (record.interrupted) {
-    // A warm process can still send deferred steering from memory. A restart
-    // loses it, so an interruption without submitted hashes requires replay.
-    if (!record.submittedHashes || msgs.length <= hashes.length) return false;
-  } else if (record.pendingTurn) {
-    if (typeof record.deliveredCount !== "number") return false;
-    const startIdx = Math.min(record.deliveredCount, hashes.length);
-    if (msgs.length <= startIdx) return false;
-  }
+  if (record.interrupted) return record.submittedHashes !== undefined && msgs.length > record.messageHashes.length;
+  if (record.pendingTurn) return record.deliveredCount !== undefined && msgs.length > record.deliveredCount;
   return true;
+}
+
+function skipAssistantReplies(messages: LanguageModelV3Message[]) {
+  let start = 0;
+  while (messages[start]?.role === "assistant") start++;
+  return messages.slice(start);
 }
 
 export function decideSync(
@@ -583,8 +573,7 @@ export function decideSync(
     if (typeof record.deliveredCount !== "number") {
       return { kind: "changed", blocks: historyBlocks(msgs, maxBytes) };
     }
-    const startIdx = Math.min(record.deliveredCount, hashes.length);
-    return { kind: "catch-up", blocks: historyBlocks(msgs.slice(startIdx), maxBytes) };
+    return { kind: "catch-up", blocks: historyBlocks(msgs.slice(record.deliveredCount), maxBytes) };
   }
 
   const afterPrefix = msgs.slice(hashes.length);
@@ -592,9 +581,7 @@ export function decideSync(
     return { kind: "catch-up", blocks: [{ type: "text", text: renderCheckpoint(afterPrefix, maxBytes) }] };
   }
 
-  let start = 0;
-  while (start < afterPrefix.length && afterPrefix[start]!.role === "assistant") start++;
-  const tail = afterPrefix.slice(start);
+  const tail = skipAssistantReplies(afterPrefix);
 
   if (tail.length === 0) return { kind: "continue", blocks: [], toolResults: [] };
   if (tail.length === 1 && tail[0]!.role === "user") {
@@ -614,20 +601,12 @@ export function decideSync(
       next++;
     }
     const rest = tail.slice(next);
-    if (rest.length === 0) {
-      return {
-        kind: "continue",
-        blocks: [],
-        toolResults: results,
-        ...(aborted ? { aborted: true, abortedBlocks: historyBlocks(tail, maxBytes) } : {}),
-      };
-    }
     if (rest.every((m) => m.role === "user")) {
       return {
         kind: "continue",
         blocks: rest.flatMap(userBlocks),
         toolResults: results,
-        ...(aborted ? { aborted: true, abortedBlocks: historyBlocks(tail, maxBytes) } : {}),
+        ...(aborted && { abortedBlocks: historyBlocks(tail, maxBytes) }),
       };
     }
   }
@@ -638,11 +617,6 @@ function hasNonEmptyBlock(blocks: AcpContentBlock[]): boolean {
   return blocks.some((b) => b.type !== "text" || b.text.trim() !== "");
 }
 
-/**
- * Computes the delta prompt blocks to send after `session/fork` when `record`'s
- * stored messages are an exact prefix of `prompt` (ignoring system messages).
- * Returns `undefined` when forking would be unsafe or would leave nothing to send.
- */
 export function decideForkDelta(
   record: SessionRecord | undefined,
   prompt: LanguageModelV3Prompt,
@@ -652,10 +626,7 @@ export function decideForkDelta(
   const msgs = prompt.filter((m) => m.role !== "system");
   const hashes = record.messageHashes;
   if (!matchesPrefix(hashes, msgs)) return undefined;
-  const afterPrefix = msgs.slice(hashes.length);
-  let start = 0;
-  while (start < afterPrefix.length && afterPrefix[start]!.role === "assistant") start++;
-  const tail = afterPrefix.slice(start);
+  const tail = skipAssistantReplies(msgs.slice(hashes.length));
   if (tail.length === 0) return undefined;
   const blocks = tail.every((m) => m.role === "user") ? tail.flatMap(userBlocks) : historyBlocks(tail, maxBytes);
   return hasNonEmptyBlock(blocks) ? blocks : undefined;

@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-// Stand-in for the CLI used only by smoke-opencode.mjs. Refuse a real home.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
 const { HOME, TEST_AGY_BARRIER } = process.env;
+assert.equal(HOME, join(dirname(process.argv[1]), "home"));
 assert.match(TEST_AGY_BARRIER, /^http:\/\/127\.0\.0\.1:\d+$/);
 const installed = join(HOME, "test-mcp.json");
 const models = ["low", "medium", "high", "xhigh"].map((id) => ({
@@ -23,8 +23,6 @@ else if (cmd === "plugin") {
 else await serve();
 
 async function connectBridge() {
-  // Launch the private proxy exactly as the plugin told agy to, using the
-  // host executable, not the Node runtime running this test.
   const { command, args, env } = JSON.parse(readFileSync(installed, "utf8")).mcpServers.bridge;
   const proxy = spawn(command, args, { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "inherit"] });
   process.once("exit", () => proxy.kill());
@@ -68,7 +66,7 @@ async function serve() {
       assert(models.some((m) => m.id === params.modelId));
       currentModelId = params.modelId;
     } else if (method === "session/prompt") {
-      // Release every project's reply together to exercise concurrent checkpoint writes.
+      // Align replies to force overlapping checkpoint writes.
       await fetch(TEST_AGY_BARRIER, { signal: AbortSignal.timeout(15000) });
       send({ method: "session/update", params: {
         sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },

@@ -10,8 +10,6 @@ type Hook = (input: unknown) => Effect.Effect<void>;
 type Login = { id: string; value: { type: "external"; methodID: string } | { type: "key"; key: string } };
 type Info = { location: { directory: string }; fork?: { sessionID: string }; parentID?: string };
 
-// The fake supplies only host services. The real registration, event consumer,
-// storage adapter, provider transform and SDK hook share a single native scope.
 export function host(directory = process.cwd()) {
   const { map, storage } = memoryStorage({ "migrations/sessions.json": true });
   const scope = Scope.makeUnsafe();

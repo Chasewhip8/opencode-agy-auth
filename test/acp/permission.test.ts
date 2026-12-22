@@ -59,6 +59,29 @@ describe("decidePermission", () => {
     expect(r.allowed).toBe(false);
   });
 
+  it("prefers a one-time rejection even for a provider-executed builtin", () => {
+    const options: AcpPermissionOption[] = [{ kind: "reject_always", optionId: "never" }, ...BOTH];
+    expect(decidePermission(req({ toolCallId: "t3", name: "manage_task" }, options))).toEqual({
+      response: { outcome: { outcome: "selected", optionId: "deny" } },
+      allowed: false,
+    });
+  });
+
+  it("rejects a bridge request missing its tool name", () => {
+    const rawInput = { ServerName: bridgeCall.rawInput.ServerName };
+    expect(decidePermission(req({ ...bridgeCall, rawInput }))).toEqual({
+      response: { outcome: { outcome: "selected", optionId: "deny" } },
+      allowed: false,
+    });
+  });
+
+  it("keeps a bridge call eligible for parking when ACP offers no allow option", () => {
+    expect(decidePermission(req(bridgeCall, [{ optionId: "deny", kind: "reject_once" }]))).toEqual({
+      response: { outcome: { outcome: "cancelled" } },
+      allowed: true,
+    });
+  });
+
   it("cancels when no reject option exists", () => {
     const r = decidePermission(req({ toolCallId: "t3", name: "run_command" }, [BOTH[0]!]));
     expect(r.response).toEqual({ outcome: { outcome: "cancelled" } });

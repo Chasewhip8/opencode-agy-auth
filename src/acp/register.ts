@@ -3,16 +3,14 @@ import { Effect } from "effect";
 import { AGY_ACP_PROVIDER_ID } from "./constants";
 import { registerDiscovery, type DiscoveryOptions } from "./discovery";
 import { AgyAcpLanguageModel, type AgyAcpDeps, type LiveSession } from "./language-model";
-import { catalogModels } from "./model-variants";
+import { resolveWireModel } from "./model-variants";
 import { AgyProcessPoolRegistry } from "./process";
 import { registerIntegration } from "./register-auth";
 import { registerSessionHooks, sessionInfo } from "./session-hooks";
 import { migrateSessions, StorageSessionStore } from "./storage";
 import { resolveSoftTimeoutMs } from "./tool-timeout";
 
-// Location instances share warm processes. The last owner gives a replacement
-// plugin a short handover window, unless OpenCode is shutting down.
-const pools = new AgyProcessPoolRegistry<LiveSession>();
+const sharedPools = new AgyProcessPoolRegistry<LiveSession>();
 
 export interface RegistrationOptions extends DiscoveryOptions {
   env?: NodeJS.ProcessEnv;
@@ -26,7 +24,7 @@ export const registerAgyAcpProvider = Effect.fn("agy.register")(function* (
   if (ctx.location.workspaceID) return;
   const env = options.env ?? process.env;
   const owner = yield* Effect.acquireRelease(
-    Effect.sync(() => (options.poolRegistry ?? pools).attach()),
+    Effect.sync(() => (options.poolRegistry ?? sharedPools).attach()),
     (owner) => Effect.tryPromise(() => owner.detach()).pipe(Effect.ignore),
   );
 
@@ -48,23 +46,17 @@ export const registerAgyAcpProvider = Effect.fn("agy.register")(function* (
   };
 
   yield* ctx.aisdk.hook("sdk", (event) => Effect.sync(() => {
-    // OpenCode merges variant settings before caching the SDK. Resolve the
-    // concrete model at use time, against the current account's inventory.
+    // The SDK can outlive the catalog that created it.
     const selected = event.model.settings?.agyModelId;
-    const timeout = resolveSoftTimeoutMs(event.options, env);
+    const softTimeoutMs = resolveSoftTimeoutMs(event.options, env);
     event.sdk = {
       languageModel(id: string) {
-        const model = catalogModels(discovery.models()).get(id);
-        const wireId = selected ?? model?.thinking?.preferred.model.modelId ?? id;
-        if (typeof wireId !== "string" || (wireId !== id || model?.thinking) &&
-          !model?.thinking?.levels.some((level) => level.model.modelId === wireId)) {
-          throw new Error(`agy model ${wireId} is not available for ${id}`);
-        }
-        return new AgyAcpLanguageModel(wireId, { ...deps, softTimeoutMs: timeout.ms }, model);
+        const { model, wireId } = resolveWireModel(discovery.models(), id, selected);
+        return new AgyAcpLanguageModel(wireId, { ...deps, softTimeoutMs }, model);
       },
     };
   }), { providerID: AGY_ACP_PROVIDER_ID });
 
-  yield* registerSessionHooks(ctx, deps, discovery.refresh, () => owner.detach(true));
+  yield* registerSessionHooks(ctx, deps, discovery.refresh, () => owner.detach("shutdown"));
   return deps;
 });

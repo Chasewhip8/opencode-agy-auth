@@ -2,13 +2,12 @@ import { describe, expect, it } from "vitest";
 import { ALLOWED_BUILTINS } from "../../src/acp/constants";
 import {
   StreamMapper,
-  cancelledCallText,
   classifyToolCall,
   mapStopReason,
   mapUsage,
   stripToolSummary,
 } from "../../src/acp/stream-map";
-import type { AcpSessionUpdate } from "../../src/acp/process";
+import type { AcpSessionUpdate, PromptResult } from "../../src/acp/process";
 
 const msg = (text: string): AcpSessionUpdate => ({
   sessionUpdate: "agent_message_chunk",
@@ -116,13 +115,12 @@ describe("text and reasoning blocks", () => {
     const a = m.map(msg("he")).parts;
     const b = m.map(msg("llo")).parts;
     const end = m.flush();
-    expect(a.map((p) => p.type)).toEqual(["text-start", "text-delta"]);
-    expect(b.map((p) => p.type)).toEqual(["text-delta"]);
-    expect(end.map((p) => p.type)).toEqual(["text-end"]);
-    const id = (a[0] as any).id;
-    expect((a[1] as any).id).toBe(id);
-    expect((b[0] as any).id).toBe(id);
-    expect((end[0] as any).id).toBe(id);
+    expect([...a, ...b, ...end]).toEqual([
+      { type: "text-start", id: "text-0" },
+      { type: "text-delta", id: "text-0", delta: "he" },
+      { type: "text-delta", id: "text-0", delta: "llo" },
+      { type: "text-end", id: "text-0" },
+    ]);
     expect(m.flush()).toEqual([]);
   });
 
@@ -133,7 +131,9 @@ describe("text and reasoning blocks", () => {
     const p3 = m.map(msg("c")).parts;
     expect(p2.map((p) => p.type)).toEqual(["text-end", "reasoning-start", "reasoning-delta"]);
     expect(p3.map((p) => p.type)).toEqual(["reasoning-end", "text-start", "text-delta"]);
-    const ids = [(p1[0] as any).id, (p2[1] as any).id, (p3[1] as any).id];
+    const ids = [...p1, ...p2, ...p3]
+      .filter((p) => p.type === "text-start" || p.type === "reasoning-start")
+      .map((p) => p.id);
     expect(new Set(ids).size).toBe(3);
     expect(m.flush().map((p) => p.type)).toEqual(["text-end"]);
   });
@@ -169,11 +169,7 @@ describe("bridge calls", () => {
     m.map(msg("x"));
     const ev = m.map(bridgeCall());
     expect(ev.parts.map((p) => p.type)).toEqual(["text-end", "tool-call"]);
-    const tc = ev.parts[1] as any;
-    expect(tc.toolCallId).toBe("t1");
-    expect(tc.toolName).toBe("read");
-    expect(tc.input).toBe(JSON.stringify({ path: "a" }));
-    expect(tc.providerExecuted).toBeUndefined();
+    expect(ev.parts[1]).toEqual({ type: "tool-call", toolCallId: "t1", toolName: "read", input: '{"path":"a"}' });
     expect(ev.bridgeCall).toEqual({ callId: "t1", toolName: "read", input: { path: "a" } });
     expect(ev.violation).toBeUndefined();
   });
@@ -232,28 +228,25 @@ describe("builtins", () => {
     expect(res.parts).toEqual([
       { type: "tool-result", toolCallId: "b1", toolName: name, result: "body" },
     ]);
-    // result emitted once
     expect(m.map({ sessionUpdate: "tool_call_update", toolCallId: "b1", status: "completed" }).parts).toEqual([]);
   });
 
-  it("falls back to rawOutput string, then JSON, then empty", () => {
-    const run = (extra: Record<string, unknown>) => {
-      const m = new StreamMapper();
-      m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "manage_task" });
-      return (m.map({ sessionUpdate: "tool_call_update", toolCallId: "b", status: "completed", ...extra } as any)
-        .parts[0] as any).result;
-    };
-    expect(run({ rawOutput: "s" })).toBe("s");
-    expect(run({ rawOutput: { jsonrpc: "2.0" } })).toBe('{"jsonrpc":"2.0"}');
-    expect(run({})).toBe("");
+  it.each([
+    ["s", "s"],
+    [{ jsonrpc: "2.0" }, '{"jsonrpc":"2.0"}'],
+    [undefined, ""],
+  ] as const)("renders rawOutput %j when the result has no text content", (rawOutput, result) => {
+    const m = new StreamMapper();
+    m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "manage_task" });
+    const ev = m.map({ sessionUpdate: "tool_call_update", toolCallId: "b", status: "completed", rawOutput });
+    expect(ev.parts[0]).toMatchObject({ type: "tool-result", result });
   });
 
   it("marks failed results as errors", () => {
     const m = new StreamMapper();
     m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "manage_task" });
     const ev = m.map({ sessionUpdate: "tool_call_update", toolCallId: "b", status: "failed", rawOutput: "boom" });
-    expect((ev.parts[0] as any).isError).toBe(true);
-    expect((ev.parts[0] as any).result).toBe("boom");
+    expect(ev.parts[0]).toMatchObject({ type: "tool-result", isError: true, result: "boom" });
   });
 
   it("emits nothing for in-progress or unknown-id updates", () => {
@@ -286,7 +279,7 @@ describe("builtins", () => {
     const m = new StreamMapper();
     m.map({ sessionUpdate: "tool_call", toolCallId: "b", name: "manage_task" });
     expect(m.flush()).toEqual([]);
-    expect((m.finish()[0] as any).toolCallId).toBe("b");
+    expect(m.finish()[0]).toMatchObject({ type: "tool-result", toolCallId: "b" });
   });
 
   it("does not duplicate a re-sent builtin tool_call", () => {
@@ -304,11 +297,10 @@ describe("builtins", () => {
       type: "tool-result",
       toolCallId: "c",
       toolName: "manage_task",
-      result: cancelledCallText("manage_task"),
+      result: "agy cancelled manage_task because another call in the same step was denied or failed. " +
+        "Retry it; to read a file, use the OpenCode read tool.",
       isError: true,
     });
-    expect(cancelledCallText("manage_task")).toContain("OpenCode read tool");
-    expect(cancelledCallText("manage_task")).not.toContain("outside the workspace");
     expect(m.finish()).toEqual([]);
   });
 
@@ -418,7 +410,7 @@ describe("mapStopReason", () => {
     expect(mapStopReason(r)).toEqual({ unified: u, raw: r });
   });
   it("maps unknown reasons to other", () => {
-    expect(mapStopReason("weird" as any).unified).toBe("other");
+    expect(mapStopReason("weird" as PromptResult["stopReason"]).unified).toBe("other");
   });
 });
 
@@ -427,6 +419,11 @@ describe("mapUsage", () => {
     const u = mapUsage(undefined);
     expect(u.inputTokens).toEqual({ total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined });
     expect(u.outputTokens).toEqual({ total: undefined, text: undefined, reasoning: undefined });
+  });
+  it("distinguishes reported zeros from missing token counts", () => {
+    const u = mapUsage({ cachedWriteTokens: 0, outputTokens: 0, thoughtTokens: 0 });
+    expect(u.inputTokens).toEqual({ total: 0, noCache: undefined, cacheRead: undefined, cacheWrite: 0 });
+    expect(u.outputTokens).toEqual({ total: 0, text: 0, reasoning: 0 });
   });
   it("maps agy usage where inputTokens is non-cached and total sums input buckets", () => {
     const u = mapUsage({

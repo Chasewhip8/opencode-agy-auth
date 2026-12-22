@@ -1,17 +1,26 @@
 import { randomUUID } from "node:crypto";
-import { constants, existsSync } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Clock, Duration, Effect, Exit, Predicate, Schema, Semaphore } from "effect";
 import { defaultExec, execAgy, type ExecFn } from "./binary";
-import { AGY_PLUGIN_NAME, agyAcpDataDir } from "./constants";
-
-/** Bump whenever any file under agy-plugin/ changes (must equal plugin.json version). */
-export const AGY_PLUGIN_VERSION = "1.2.1";
+import {
+  AGY_ACP_PROVIDER_ID,
+  AGY_AGENT_NAME,
+  AGY_PLUGIN_NAME,
+  AGY_SIDE_AGENT_NAME,
+  BRIDGE_SERVER_KEY,
+  agyAcpDataDir,
+} from "./constants";
 
 export const AGY_PLUGIN_NOTICE =
-  'google-agy-acp installed the agy plugin "opencode-bridge" into agy\'s global plugins (~/.gemini/config/plugins/) so agy can call OpenCode tools. Remove it with: agy plugin uninstall opencode-bridge';
+  `${AGY_ACP_PROVIDER_ID} installed "${AGY_PLUGIN_NAME}" globally for agy (~/.gemini/config/plugins/). Remove it with: agy plugin uninstall ${AGY_PLUGIN_NAME}`;
+
+const decodeManifest = Schema.decodeEffect(Schema.fromJsonString(Schema.Struct({
+  name: Schema.Literal(AGY_PLUGIN_NAME),
+  version: Schema.String.check(Schema.isPattern(/^\d+\.\d+\.\d+$/)),
+})));
 
 const Stamp = Schema.Struct({
   version: Schema.String,
@@ -23,10 +32,7 @@ const Stamp = Schema.Struct({
 export type AgyPluginStamp = typeof Stamp.Type;
 const decodeStamp = Schema.decodeEffect(Schema.fromJsonString(Stamp));
 
-/**
- * Compiled OpenCode is a bun binary: running it with a script path starts
- * OpenCode itself unless BUN_BE_BUN=1 makes it behave as plain bun.
- */
+// Otherwise the compiled host launches another OpenCode instance instead of the proxy.
 export function bridgeLaunchEnv(
   versions: { node?: string; bun?: string } = process.versions,
 ): Record<string, string> | undefined {
@@ -78,22 +84,39 @@ const bridgePath = Effect.fnUntraced(function* (file: string) {
 });
 
 const proxy = "bridge-proxy.mts";
-const templateFiles = ["plugin.json", proxy, "agents/opencode.md", "agents/opencode-side.md"];
 const privateFile = { mode: 0o600, flag: "wx" };
 
-/** Publish a complete private copy. Never overwrite the template or repair an old copy in place. */
-export const materializeAgyPluginEffect = Effect.fn("materializeAgyPlugin")(function* (o: {
-  templateDir: string;
-  dataDir: string;
-  nodePath: string;
-  version: string;
-  launchEnv?: Record<string, string>;
-}) {
-  const root = path.resolve(o.dataDir, "agy-plugin");
-  if (path.basename(o.version) !== o.version) return yield* Effect.fail(new Error("Invalid bridge version"));
-  yield* bridgePath(root);
+const readTemplate = Effect.fnUntraced(function* (templateDir: string) {
+  const read = Effect.fnUntraced(function* (name: string) {
+    const file = path.join(templateDir, name);
+    if (!(yield* bridgePath(file))?.isFile()) return yield* Effect.fail(new Error(`Missing bridge file: ${file}`));
+    return yield* fileIO(() => readFile(file, "utf8"));
+  });
+  const manifest = yield* read("plugin.json");
+  const { version } = yield* decodeManifest(manifest).pipe(
+    Effect.mapError(() => new Error(`Invalid ${AGY_PLUGIN_NAME} manifest: ${templateDir}/plugin.json`)),
+  );
+  yield* bridgePath(path.join(templateDir, "agents"));
+  const files: Record<string, string> = { "plugin.json": manifest };
+  for (const name of [proxy, `agents/${AGY_AGENT_NAME}.md`, `agents/${AGY_SIDE_AGENT_NAME}.md`]) {
+    files[name] = yield* read(name);
+  }
+  return { version, files };
+});
+
+function bridgeFiles(files: Record<string, string>, nodePath: string, env?: Record<string, string>) {
+  return (dir: string) => {
+    const bridge = { command: nodePath, args: [path.join(dir, proxy)], ...(env && { env }) };
+    const config = { mcpServers: { [BRIDGE_SERVER_KEY]: bridge } };
+    return Object.entries({ ...files, "mcp_config.json": `${JSON.stringify(config, null, 2)}\n` });
+  };
+}
+
+const materialize = Effect.fnUntraced(function* (
+  root: string, version: string, files: ReturnType<typeof bridgeFiles>,
+) {
   yield* fileIO(() => mkdir(root, { recursive: true, mode: 0o700 }));
-  const dir = path.join(root, `${o.version}-${randomUUID()}`);
+  const dir = path.join(root, `${version}-${randomUUID()}`);
   const staging = yield* Effect.acquireRelease(
     fileIO(() => mkdtemp(path.join(root, ".staging-"))),
     (owned, exit) => Exit.isFailure(exit)
@@ -101,33 +124,24 @@ export const materializeAgyPluginEffect = Effect.fn("materializeAgyPlugin")(func
       : Effect.void,
   );
   yield* fileIO(() => mkdir(path.join(staging, "agents"), { mode: 0o700 }));
-  // Copy only the shipped files. In particular, don't copy the read-only placeholder config.
-  yield* bridgePath(path.join(o.templateDir, "agents"));
-  for (const name of templateFiles) {
-    const src = path.join(o.templateDir, name);
-    yield* bridgePath(src);
-    yield* fileIO(() => copyFile(src, path.join(staging, name), constants.COPYFILE_EXCL));
+  for (const [name, content] of files(dir)) {
+    yield* fileIO(() => writeFile(path.join(staging, name), content, privateFile));
   }
-  const config = {
-    mcpServers: {
-      bridge: {
-        command: o.nodePath,
-        args: [path.join(dir, proxy)],
-        ...(o.launchEnv ? { env: o.launchEnv } : {}),
-      },
-    },
-  };
-  yield* fileIO(() => writeFile(path.join(staging, "mcp_config.json"), `${JSON.stringify(config, null, 2)}\n`, privateFile));
   yield* fileIO(() => rename(staging, dir));
   return dir;
 }, Effect.scoped);
 
-const isMaterialized = Effect.fnUntraced(function* (root: string, dir: string) {
-  if (path.dirname(dir) !== root || !path.basename(dir).startsWith(`${AGY_PLUGIN_VERSION}-`)) return false;
+const matchesInstallation = Effect.fnUntraced(function* (
+  root: string, { dir, version }: AgyPluginStamp, files: ReturnType<typeof bridgeFiles>,
+) {
+  if (path.dirname(dir) !== root || !path.basename(dir).startsWith(`${version}-`)) return false;
   if (!(yield* bridgePath(dir))?.isDirectory()) return false;
   if (!(yield* bridgePath(path.join(dir, "agents")))?.isDirectory()) return false;
-  for (const name of [...templateFiles, "mcp_config.json"]) {
-    if (!(yield* bridgePath(path.join(dir, name)))?.isFile()) return false;
+  for (const [name, expected] of files(dir)) {
+    const file = path.join(dir, name);
+    const info = yield* bridgePath(file);
+    if (!info?.isFile() || info.size !== Buffer.byteLength(expected)) return false;
+    if ((yield* fileIO(() => readFile(file, "utf8"))) !== expected) return false;
   }
   return true;
 });
@@ -157,7 +171,10 @@ export const ensureAgyPluginEffect = Effect.fn("ensureAgyPlugin")(function* (
   const nodePath = o.nodePath ?? process.execPath;
   const launchEnv = o.launchEnv ?? bridgeLaunchEnv();
   const plugin = (...args: string[]) => execAgy(o.exec ?? defaultExec, o.agyPath, ["plugin", ...args]);
-  const version = AGY_PLUGIN_VERSION;
+  const templateDir = o.templateDir ?? (yield* Effect.try({ try: agyPluginTemplateDir, catch: (e) => new Error(errorText(e)) }));
+  const template = yield* readTemplate(templateDir);
+  const { version } = template;
+  const files = bridgeFiles(template.files, nodePath, launchEnv);
   const root = path.resolve(dataDir, "agy-plugin");
   const stampFile = path.join(root, "installed.json");
   yield* bridgePath(root);
@@ -171,21 +188,14 @@ export const ensureAgyPluginEffect = Effect.fn("ensureAgyPlugin")(function* (
   );
   const listed = pluginState !== "missing";
   const stale = stamp !== null && (stamp.version !== version || stamp.nodePath !== nodePath || !sameEnv(stamp.launchEnv, launchEnv));
-  if (stamp && listed && !stale && (yield* isMaterialized(root, stamp.dir))) {
+  if (stamp && listed && !stale && (yield* matchesInstallation(root, stamp, files))) {
     if (pluginState === "enabled") return { status: "current", dir: stamp.dir, version };
     if (yield* Effect.isSuccess(plugin("enable", AGY_PLUGIN_NAME))) {
       return { status: "updated", dir: stamp.dir, version };
     }
   }
 
-  const templateDir = o.templateDir ?? (yield* Effect.try({ try: agyPluginTemplateDir, catch: (e) => new Error(errorText(e)) }));
-  const dir = yield* materializeAgyPluginEffect({
-    templateDir,
-    dataDir,
-    nodePath,
-    version,
-    ...(launchEnv ? { launchEnv } : {}),
-  });
+  const dir = yield* materialize(root, version, files);
 
   if (stamp || listed) yield* Effect.ignore(plugin("uninstall", AGY_PLUGIN_NAME));
   // Keep a complete copy on CLI failure so the manual recovery command works.

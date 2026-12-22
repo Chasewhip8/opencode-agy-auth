@@ -36,10 +36,7 @@ const isExecutable = Effect.fnUntraced(function* (file: string, platform: NodeJS
   return true;
 }, Effect.orElseSucceed(() => false));
 
-/**
- * Only directly spawnable Windows executable extensions. Node >= 18.20.2 / 20.12.2 / 22+
- * rejects `.cmd`/`.bat` (and other shell scripts) with EINVAL when `shell: true` is disabled.
- */
+// Node cannot launch .cmd or .bat shims without a shell.
 const DIRECT_WIN_EXTS = new Set([".exe", ".com"]);
 
 function windowsExtensions(env: NodeJS.ProcessEnv): string[] {
@@ -59,11 +56,6 @@ function windowsExtensions(env: NodeJS.ProcessEnv): string[] {
   return out.length > 0 ? out : [".exe", ".com"];
 }
 
-/**
- * OPENCODE_AGY_PATH wins when set and executable; otherwise `agy` is looked up
- * on PATH (with directly spawnable PATHEXT binaries and standard install
- * fallbacks on Windows). A non-executable override falls back to the PATH lookup.
- */
 export const resolveAgyPathEffect = Effect.fnUntraced(function* (
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
@@ -168,11 +160,6 @@ function toModelInfo(raw: unknown): AcpModelInfo | undefined {
   return typeof label === "string" ? { modelId: id, name: label } : { modelId: id };
 }
 
-/**
- * Parses `agy --output-format stream-json models` NDJSON output. Returns the
- * models from the first `command_result` line, or undefined when no such
- * line exists (unrecognized output).
- */
 export function parseAgyModelsOutput(stdout: string): AcpModelInfo[] | undefined {
   for (const line of stdout.split("\n")) {
     const event = decodeModels(line);

@@ -1,25 +1,28 @@
 import { AGY_ACP_PROVIDER_ID } from "./constants";
 import type { AcpModelInfo } from "./process";
 
-const LEVELS = ["low", "medium", "high", "xhigh"];
-type Level = { id: string; model: AcpModelInfo };
+const LEVELS = ["low", "medium", "high", "xhigh"] as const;
+type Level = { id: typeof LEVELS[number]; model: AcpModelInfo };
 export type PersistedModel = AcpModelInfo & { hidden?: boolean };
 export type CatalogModel = PersistedModel & {
   thinking?: { preferred: Level; levels: Level[] };
 };
 
-// Discovery, learned limits and ACP sessions all use the concrete IDs. Only
-// the OpenCode catalog groups them, even if the account has just one level.
+function syntheticBase(model: PersistedModel, byId: ReadonlyMap<string, PersistedModel>) {
+  if (model.hidden) return;
+  const split = model.modelId.lastIndexOf("-");
+  const base = model.modelId.slice(0, split);
+  if (byId.has(base) || !/^(gemini|claude)-/.test(base)) return;
+  const suffix = model.modelId.slice(split + 1);
+  return LEVELS.some((level) => suffix === level) ? base : undefined;
+}
+
 export function catalogModels(models: readonly PersistedModel[]): Map<string, CatalogModel> {
   const byId = new Map(models.map((m) => [m.modelId, m]));
   const catalog = new Map<string, CatalogModel>();
   for (const model of byId.values()) {
-    const split = model.modelId.lastIndexOf("-");
-    const base = model.modelId.slice(0, split);
-    const suffix = model.modelId.slice(split + 1);
-    // Keep retired IDs addressable as deprecated models, never as available
-    // levels. Even a retired real base ID takes precedence over a synthetic one.
-    if (model.hidden || !/^(gemini|claude)-/.test(base) || !LEVELS.includes(suffix) || byId.has(base)) {
+    const base = syntheticBase(model, byId);
+    if (!base) {
       catalog.set(model.modelId, model);
       continue;
     }
@@ -41,8 +44,16 @@ export function catalogModels(models: readonly PersistedModel[]): Map<string, Ca
   return catalog;
 }
 
-// OpenCode's opencode.prompt.identity inserts this exact block in the system
-// prompt. A pre-variant session used its concrete model's name and ID.
+export function resolveWireModel(models: readonly PersistedModel[], id: string, selection: unknown) {
+  const model = catalogModels(models).get(id);
+  if (selection == null) return { model, wireId: model?.thinking?.preferred.model.modelId ?? id };
+  if (!model?.thinking && selection === id) return { model, wireId: id };
+  const match = model?.thinking?.levels.find(({ model }) => model.modelId === selection);
+  if (!match) throw new Error(`agy model ${selection} is not available for ${id}`);
+  return { model, wireId: match.model.modelId };
+}
+
+// Before variants, OpenCode's identity block used the concrete name and ID.
 function identity(model: AcpModelInfo): string {
   return [
     "# Your Model",

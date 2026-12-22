@@ -7,6 +7,7 @@ import {
   decideSync,
   fingerprintOf,
   hashMessage,
+  interruptRecord,
   isToolMedia,
   renderCheckpoint,
   renderToolIndex,
@@ -495,13 +496,13 @@ describe("decideSync", () => {
     expect(d.blocks).toHaveLength(1);
   });
 
-  it("edit_earlier_message_is_changed", () => {
+  it("detects an edit to an earlier message even when new input follows", () => {
     const hist = [user("a"), asst("b"), user("c")];
     const edited = [user("a"), asst("EDIT"), user("c"), user("d")];
     expect(decideSync(rec(hist), edited, "fp").kind).toBe("changed");
   });
 
-  it("compaction_is_changed", () => {
+  it("treats shortened history as a change even when the prefix matches", () => {
     const hist = [user("a"), asst("b"), user("c")];
     expect(decideSync(rec(hist), [user("a")], "fp").kind).toBe("changed");
   });
@@ -600,7 +601,7 @@ describe("decideSync", () => {
     });
   });
 
-  it("marks continue decision aborted with abortedBlocks when providerOptions flags toolAborted", () => {
+  it("prepares a recovery checkpoint when OpenCode reports an aborted tool", () => {
     const hist = [user("a")];
     const abortedTool: LanguageModelV3Message = {
       role: "tool",
@@ -618,27 +619,25 @@ describe("decideSync", () => {
     const abortedOnly = decideSync(rec(hist), [...hist, abortedTool], "fp");
     expect(abortedOnly.kind).toBe("continue");
     if (abortedOnly.kind !== "continue") throw new Error("expected continue");
-    expect(abortedOnly.aborted).toBe(true);
     expect(abortedOnly.blocks).toEqual([]);
     expect(abortedOnly.toolResults).toEqual([
       { toolCallId: "c1", outcome: { text: "Tool execution aborted", isError: true } },
     ]);
     expect(abortedOnly.abortedBlocks).toHaveLength(1);
-    const onlyBlock = abortedOnly.abortedBlocks![0] as { type: string; text: string };
-    expect(onlyBlock.type).toBe("text");
+    const onlyBlock = abortedOnly.abortedBlocks?.[0];
+    assert(onlyBlock?.type === "text");
     expect(onlyBlock.text).toContain("<conversation-checkpoint>");
     expect(onlyBlock.text).toContain("Tool execution aborted");
 
     const abortedWithUser = decideSync(rec(hist), [...hist, abortedTool, user("try another way")], "fp");
     expect(abortedWithUser.kind).toBe("continue");
     if (abortedWithUser.kind !== "continue") throw new Error("expected continue");
-    expect(abortedWithUser.aborted).toBe(true);
     expect(abortedWithUser.blocks).toEqual([{ type: "text", text: "try another way" }]);
     expect(abortedWithUser.abortedBlocks).toHaveLength(2);
     assert(abortedWithUser.abortedBlocks?.[0]?.type === "text");
     expect(abortedWithUser.abortedBlocks[0].text).toContain("<conversation-checkpoint>");
     expect(abortedWithUser.abortedBlocks[0].text).toContain("Tool execution aborted");
-    expect(abortedWithUser.abortedBlocks![1]).toEqual({ type: "text", text: "try another way" });
+    expect(abortedWithUser.abortedBlocks[1]).toEqual({ type: "text", text: "try another way" });
   });
 
   it("identifies OpenCode lowered tool media user messages with isToolMedia", () => {
@@ -695,9 +694,17 @@ describe("decideSync", () => {
     ).toBe(false);
   });
 
-  it("folds trailing isToolMedia files into last tool result without overwriting inline images or producing steering blocks", () => {
+  const mediaMsg: LanguageModelV3Message = {
+    role: "user",
+    content: [
+      { type: "text", text: "Attached media from tool result:" },
+      { type: "file", mediaType: "image/png", data: "QUJD" },
+    ],
+  };
+
+  it("adds trailing media to the last tool result without overwriting inline images", () => {
     const hist = [user("a")];
-    const mediaMsg: LanguageModelV3Message = {
+    const attachments: LanguageModelV3Message = {
       role: "user",
       content: [
         { type: "text", text: "Attached media from tool result:" },
@@ -717,7 +724,7 @@ describe("decideSync", () => {
     });
     const d = decideSync(
       rec(hist),
-      [...hist, toolMsg("c1", "read", { type: "text", value: "first" }), inlineTool, mediaMsg],
+      [...hist, toolMsg("c1", "read", { type: "text", value: "first" }), inlineTool, attachments],
       "fp",
     );
     expect(d).toEqual({
@@ -740,8 +747,10 @@ describe("decideSync", () => {
         },
       ],
     });
+  });
 
-    // Empty outcome text gets no leading newline and creates images array when absent.
+  it("adds media to an empty result without a leading newline", () => {
+    const hist = [user("a")];
     const emptyTextTool = toolMsg("c3", "capture", { type: "text", value: "" });
     const dEmpty = decideSync(
       rec(hist),
@@ -773,8 +782,10 @@ describe("decideSync", () => {
         },
       ],
     });
+  });
 
-    // Non-image-only isToolMedia appends fileNote without adding an images property.
+  it("omits unsupported tool attachments with a note, not an empty image list", () => {
+    const hist = [user("a")];
     const dPdfOnly = decideSync(
       rec(hist),
       [
@@ -795,8 +806,10 @@ describe("decideSync", () => {
       blocks: [],
       toolResults: [{ toolCallId: "c3b", outcome: { text: "loaded\n[file omitted: spec.pdf]", isError: false } }],
     });
+  });
 
-    // Empty tool message (no tool-result parts) does not fold isToolMedia.
+  it("preserves attachments when there is no preceding tool result", () => {
+    const hist = [user("a")];
     const dNoResults = decideSync(
       rec(hist),
       [...hist, { role: "tool", content: [] }, mediaMsg],
@@ -806,8 +819,10 @@ describe("decideSync", () => {
     if (dNoResults.kind !== "continue") throw new Error("expected continue");
     expect(dNoResults.toolResults).toEqual([]);
     expect(dNoResults.blocks.length).toBeGreaterThan(0);
+  });
 
-    // Aborted tool + trailing isToolMedia still covers the full tail in abortedBlocks.
+  it("keeps tool media in the recovery prompt after an abort", () => {
+    const hist = [user("a")];
     const abortedTool: LanguageModelV3Message = {
       role: "tool",
       content: [
@@ -830,7 +845,6 @@ describe("decideSync", () => {
     const dAborted = decideSync(rec(hist), [...hist, abortedTool, imgMedia], "fp");
     expect(dAborted.kind).toBe("continue");
     if (dAborted.kind !== "continue") throw new Error("expected continue");
-    expect(dAborted.aborted).toBe(true);
     expect(dAborted.blocks).toEqual([]);
     expect(dAborted.toolResults).toEqual([
       {
@@ -841,15 +855,8 @@ describe("decideSync", () => {
     expect(dAborted.abortedBlocks).toContainEqual({ type: "image", data: "QUJD", mimeType: "image/png" });
   });
 
-  it("keeps real user steering after tool + isToolMedia as continue blocks", () => {
+  it("keeps real user input separate from the preceding tool media", () => {
     const hist = [user("a")];
-    const mediaMsg: LanguageModelV3Message = {
-      role: "user",
-      content: [
-        { type: "text", text: "Attached media from tool result:" },
-        { type: "file", mediaType: "image/png", data: "QUJD" },
-      ],
-    };
     const d = decideSync(
       rec(hist),
       [...hist, toolMsg("c1", "read", { type: "text", value: "ok" }), mediaMsg, user("steer 1"), user("steer 2")],
@@ -868,8 +875,10 @@ describe("decideSync", () => {
         { type: "text", text: "steer 2" },
       ],
     });
+  });
 
-    // Non-user message after tool + isToolMedia still falls back to catch-up.
+  it("catches up when an assistant message follows tool media", () => {
+    const hist = [user("a")];
     const mixed = decideSync(
       rec(hist),
       [...hist, toolMsg("c1", "read", { type: "text", value: "ok" }), mediaMsg, asst("mid"), user("later")],
@@ -1126,12 +1135,9 @@ describe("checkpoint byte budgeting", () => {
     expect(d.blocks).toEqual([{ type: "text", text: bigTrailing }]);
   });
 
-  it("respects tiny maxBytes smaller than checkpoint wrapper", () => {
-    const out = renderCheckpoint([user("hello")], 20);
-    expect(bytesOf(out)).toBeLessThanOrEqual(20);
-    // bodyBudget positive but smaller than omission marker still stays within maxBytes
-    const tight = renderCheckpoint([user("hello world ".repeat(10))], 65);
-    expect(bytesOf(tight)).toBeLessThanOrEqual(65);
+  it.each([20, 65])("fits %i bytes even without space for the wrapper or omission marker", (maxBytes) => {
+    const out = renderCheckpoint([user("hello world ".repeat(10))], maxBytes);
+    expect(bytesOf(out)).toBeLessThanOrEqual(maxBytes);
   });
 
   it("hard-clamps oversized last entry in multi-turn history and handles mixed trailing user blocks", () => {
@@ -1259,23 +1265,40 @@ describe("canResumeSession", () => {
     expect(canResumeSession(r, prompt, "fp")).toBe(true);
   });
 
-  it("rejects missing, empty, mismatched fingerprint, diverged prefix, legacy records, edited interrupted turns, or empty delta", () => {
+  it("never resumes an interrupted turn past input that only existed in the old process", () => {
+    const submitted = hist.map(hashMessage);
+    const previous = rec([...hist, user("steer")], {
+      authKey: "oauth-personal:none", pendingTurn: true, deliveredCount: hist.length,
+    });
+    const interrupted = interruptRecord("s1", "fp", previous, submitted);
+    expect(interrupted).toMatchObject({ interrupted: true, authKey: "oauth-personal:none" });
+    expect(interrupted).not.toHaveProperty("pendingTurn");
+    expect(interrupted).not.toHaveProperty("deliveredCount");
+    expect(interrupted).not.toHaveProperty("submittedHashes");
+    const next = [...hist, user("steer"), user("next")];
+    expect(canResumeSession(interrupted, next, "fp")).toBe(false);
+    expect(canResumeSession(interruptRecord("s1", "fp", rec(hist), submitted), next, "fp")).toBe(true);
+  });
+
+  it("requires a checkpoint with a compatible fingerprint and history", () => {
     const next: LanguageModelV3Prompt = [sys, ...hist, user("q2")];
-    const submittedHashes = [...hist, user("q2")].map(hashMessage);
     expect(canResumeSession(undefined, next, "fp")).toBe(false);
     expect(canResumeSession(rec([]), next, "fp")).toBe(false);
     expect(canResumeSession(rec(hist), next, "other-fp")).toBe(false);
-    // Undo / rewind shorter than stored prefix cannot resume the old session.
     expect(canResumeSession(rec(hist), [sys, user("q1")], "fp")).toBe(false);
-    // Interrupted record without submittedHashes (legacy or killed-on-timeout) cannot safely resume.
+  });
+
+  it("replays when the interrupted input was edited or the delivery boundary is unknown", () => {
+    const next: LanguageModelV3Prompt = [sys, ...hist, user("q2")];
+    const submittedHashes = [...hist, user("q2")].map(hashMessage);
     expect(canResumeSession(rec(hist, { interrupted: true }), next, "fp")).toBe(false);
-    // Interrupted turn edited from q2 -> q2-edited: submittedHashes no longer matches prefix.
     expect(
       canResumeSession(rec(hist, { interrupted: true, submittedHashes }), [sys, ...hist, user("q2-edited")], "fp"),
     ).toBe(false);
-    // Legacy pendingTurn record without deliveredCount may have unsent deferred steering.
     expect(canResumeSession(rec(hist, { pendingTurn: true }), next, "fp")).toBe(false);
-    // Interrupted or pendingTurn with nothing after start index would produce an empty catch-up block.
+  });
+
+  it("does not restart a paused or interrupted turn with an empty delta", () => {
     expect(
       canResumeSession(rec(hist, { interrupted: true, submittedHashes: hist.map(hashMessage) }), [sys, ...hist], "fp"),
     ).toBe(false);
@@ -1379,10 +1402,8 @@ describe("decideForkDelta", () => {
   });
 
   it("rejects mid-conversation forks and mutated prefixes", () => {
-    // Mid-conversation fork (prompt shorter than stored history)
     expect(decideForkDelta(rec(hist), [sys, user("q1"), asst("a1"), user("branch")])).toBeUndefined();
     expect(decideForkDelta(rec(hist), [sys, user("q1"), user("branch")])).toBeUndefined();
-    // Mutated earlier message (e.g. compressed/pruned history)
     expect(
       decideForkDelta(rec(hist), [sys, user("q1-edited"), asst("a1"), user("q2"), asst("a2"), user("summarize")]),
     ).toBeUndefined();

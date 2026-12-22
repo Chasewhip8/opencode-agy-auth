@@ -18,15 +18,14 @@ export interface BridgeToolDef {
 }
 
 export interface BridgeCall {
-  /** ACP toolCallId. */
   callId: string;
   toolName: string;
   input: unknown;
 }
 
 export type ToolImage = { data: string; mimeType: string };
-/** An OpenCode tool result as agy sees it: text plus optional base64 images. */
 export type ToolOutcome = { text: string; isError: boolean; images?: ToolImage[] };
+type LateResult = { callId: string; outcome: ToolOutcome };
 
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -39,24 +38,24 @@ function canonical(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-interface Entry {
+interface ExpectedCall {
+  kind: "expected";
   callId: string;
   toolName: string;
   canon: string;
-  claimed: boolean;
-  timedOut: boolean;
   early?: ToolOutcome;
-  result?: Deferred.Deferred<ToolOutcome>;
 }
+
+type WaitingCall = { kind: "waiting"; callId: string; result: Deferred.Deferred<ToolOutcome> };
+type Entry = ExpectedCall | WaitingCall | { kind: "late" };
 
 export class PendingTools {
   private readonly entries = new Map<string, Entry>();
-  private late: Array<{ callId: string; outcome: ToolOutcome }> = [];
+  private late: LateResult[] = [];
 
   constructor(
     private readonly opts: {
       softTimeoutMs: number | null;
-      /** Called when the MCP client claims an expected call (agy's tools/call arrived). */
       onClaim?: (callId: string) => void;
     },
   ) {}
@@ -71,20 +70,19 @@ export class PendingTools {
 
   expect(call: BridgeCall): void {
     this.entries.set(call.callId, {
+      kind: "expected",
       callId: call.callId,
       toolName: call.toolName,
       canon: canonical(stripToolSummary(call.input)),
-      claimed: false,
-      timedOut: false,
     });
   }
 
-  /** First unclaimed entry for `toolName` with equal input, else the first unclaimed one for `toolName`. */
-  private find(toolName: string, input: unknown): Entry | undefined {
+  // MCP tools/call doesn't carry the ACP call ID.
+  private find(toolName: string, input: unknown): ExpectedCall | undefined {
     const canon = canonical(stripToolSummary(input));
-    let fallback: Entry | undefined;
+    let fallback: ExpectedCall | undefined;
     for (const entry of this.entries.values()) {
-      if (entry.claimed || entry.toolName !== toolName) continue;
+      if (entry.kind !== "expected" || entry.toolName !== toolName) continue;
       if (entry.canon === canon) return entry;
       fallback ??= entry;
     }
@@ -96,98 +94,80 @@ export class PendingTools {
     if (!entry) {
       return Promise.resolve({ text: `No pending OpenCode tool call for ${toolName}`, isError: true });
     }
-    entry.claimed = true;
-    this.opts.onClaim?.(entry.callId);
-    if (entry.early) {
-      this.entries.delete(entry.callId);
-      return Promise.resolve(entry.early);
+    const { callId, early } = entry;
+    const waiting: WaitingCall = { kind: "waiting", callId, result: Deferred.makeUnsafe<ToolOutcome>() };
+    this.entries.set(callId, waiting);
+    this.opts.onClaim?.(callId);
+    if (early) {
+      this.entries.delete(callId);
+      return Promise.resolve(early);
     }
-    entry.result = Deferred.makeUnsafe<ToolOutcome>();
-    const wait = Deferred.await(entry.result);
+    const wait = Deferred.await(waiting.result);
     const ms = this.opts.softTimeoutMs;
     if (ms === null) return Effect.runPromise(wait);
     return Effect.runPromise(wait.pipe(Effect.timeoutOrElse({
       duration: ms,
       orElse: () => {
-        entry.timedOut = true;
+        this.routeLate(waiting);
         return Effect.succeed({ text: STILL_RUNNING_TEXT, isError: false });
       },
     })));
   }
 
-  /**
-   * agy's call was refused before reaching OpenCode (invalid input), but OpenCode
-   * already saw the tool call and may still run it. Claims the matching entry as
-   * soft-timed-out, so OpenCode's result is delivered later as a late result and
-   * the entry can never be handed to another call.
-   */
+  // MCP can reject a call that OpenCode is already running.
   abandon(toolName: string, input: unknown): void {
     const entry = this.find(toolName, input);
     if (!entry) return;
     this.opts.onClaim?.(entry.callId);
-    this.abandonEntry(entry);
+    this.routeLate(entry);
   }
 
-  /**
-   * Marks an unclaimed call as soft-timed-out by id when agy settles the turn
-   * after parking it via permission without ever invoking the MCP bridge.
-   */
+  // A permission request can park a call without a matching MCP request.
   abandonById(callId: string): boolean {
     const entry = this.entries.get(callId);
-    if (!entry || entry.claimed) return false;
-    this.abandonEntry(entry);
+    if (entry?.kind !== "expected") return false;
+    this.routeLate(entry);
     return true;
   }
 
-  private abandonEntry(entry: Entry): void {
-    entry.claimed = true;
-    if (entry.early) {
-      this.entries.delete(entry.callId);
-      this.late.push({ callId: entry.callId, outcome: entry.early });
-      return;
-    }
-    entry.timedOut = true;
+  private routeLate(entry: ExpectedCall | WaitingCall): void {
+    const { callId } = entry;
+    if (this.entries.get(callId) !== entry) return;
+    this.entries.set(callId, { kind: "late" });
+    if (entry.kind === "expected" && entry.early) this.resolve(callId, entry.early);
   }
 
-  /** Removes an expected call that agy abandoned before ever parking or claiming it. */
   drop(callId: string): boolean {
-    const entry = this.entries.get(callId);
-    if (!entry || entry.claimed) return false;
-    this.entries.delete(callId);
-    return true;
+    return this.entries.get(callId)?.kind === "expected" && this.entries.delete(callId);
   }
 
   resolve(callId: string, outcome: ToolOutcome): boolean {
     const entry = this.entries.get(callId);
     if (!entry) return false;
-    if (entry.timedOut) {
-      this.entries.delete(callId);
-      this.late.push({ callId, outcome });
+    if (entry.kind === "expected") {
+      entry.early = outcome;
       return true;
     }
-    if (entry.result) {
-      this.entries.delete(callId);
-      Deferred.doneUnsafe(entry.result, Effect.succeed(outcome));
-      return true;
-    }
-    entry.early = outcome;
+    this.entries.delete(callId);
+    if (entry.kind === "late") this.late.push({ callId, outcome });
+    else Deferred.doneUnsafe(entry.result, Effect.succeed(outcome));
     return true;
   }
 
   rejectAll(text: string): void {
     for (const entry of this.entries.values()) {
-      if (entry.result) Deferred.doneUnsafe(entry.result, Effect.succeed({ text, isError: true }));
+      if (entry.kind === "waiting") Deferred.doneUnsafe(entry.result, Effect.succeed({ text, isError: true }));
     }
     this.entries.clear();
   }
 
-  takeLateResults(): Array<{ callId: string; outcome: ToolOutcome }> {
+  takeLateResults(): LateResult[] {
     const out = this.late;
     this.late = [];
     return out;
   }
 
-  requeueLateResults(items: Array<{ callId: string; outcome: ToolOutcome }>): void {
+  requeueLateResults(items: LateResult[]): void {
     if (items.length > 0) this.late.unshift(...items);
   }
 }

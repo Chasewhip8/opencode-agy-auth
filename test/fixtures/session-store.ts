@@ -22,13 +22,11 @@ export function memoryStorage(initial: Record<string, Schema.Json> = {}) {
   return { storage, map };
 }
 
-// Reopen the same host storage by fixture path, inheriting the native Effect
-// methods so tests exercise the same cancellation and locking as production.
-const stores = new Map<string, StorageDomain>();
+const storesByPath = new Map<string, StorageDomain>();
 export class SessionStore extends StorageSessionStore {
   constructor(readonly filePath: string) {
-    const storage = stores.get(filePath) ?? memoryStorage().storage;
-    stores.set(filePath, storage);
+    const storage = storesByPath.get(filePath) ?? memoryStorage().storage;
+    storesByPath.set(filePath, storage);
     super(storage);
   }
 }

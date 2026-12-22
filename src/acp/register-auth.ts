@@ -23,14 +23,7 @@ function externalMethod(
   } as const satisfies IntegrationMethodRegistration;
 }
 
-/**
- * Auth methods, mapped to agy's ACP `authMethods`. Google login methods are
- * external: the user signs in with agy itself (`agy login`, or `agy` on older
- * versions) and the plugin never touches agy's OAuth tokens. OpenCode's
- * `type: "command"` auth treats stdout as a stored API key (`Credential.Key`)
- * and closes stdin, so it cannot run interactive CLI sign-in. The API key is
- * stored by OpenCode (method type `key`).
- */
+// OpenCode command auth captures stdout as a key and cannot run interactive login.
 export const AGY_ACP_AUTH_METHODS = [
   externalMethod(
     "oauth-personal",
@@ -62,22 +55,18 @@ export const registerIntegration = Effect.fn("agy.registerIntegration")(function
   });
 });
 
-export interface ResolvedAuth {
-  /**
-   * Non-secret identity of the active credential; changes on connection or key
-   * switch. Holds a truncated SHA-256 of an API key, never the key itself.
-   */
+export type ResolvedAuth = {
   identity: string;
   connection: Effect.Success<ReturnType<Plugin.Context["integration"]["connection"]["active"]>>;
-  method: AgyAuthMethod;
-  apiKey?: string;
-}
+} & (
+  | { method: "gemini-api-key"; apiKey: string }
+  | { method: Exclude<AgyAuthMethod, "gemini-api-key">; apiKey?: never }
+);
 
 function unavailable() {
   return new Error("Cannot resolve the selected Antigravity credential. Reconnect google-agy-acp in OpenCode.");
 }
 
-/** Only an explicitly disconnected host may fall back to agy's own login. */
 export const resolveAuth = Effect.fn("agy.resolveAuth")(function* (
   ctx: Plugin.Context,
 ): Effect.fn.Return<ResolvedAuth, Error> {
@@ -101,7 +90,6 @@ export const resolveAuth = Effect.fn("agy.resolveAuth")(function* (
   return yield* Effect.fail(unavailable());
 }, Effect.catchDefect(() => Effect.fail(unavailable())));
 
-/** Report to the connection used by the turn, never whichever account is active now. */
 export function publishStatus(ctx: Plugin.Context, connection: ResolvedAuth["connection"], failure: string | undefined) {
   if (!connection) return Effect.void;
   return ctx.integration.connection.status({

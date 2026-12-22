@@ -7,7 +7,7 @@ import { AgyAcpError, toAgyError } from "./errors";
 import type { AgyAuth } from "./live-session";
 import { applyAgyAuthEnv, type AcpModelInfo } from "./process";
 import { publishStatus, resolveAuth, type ResolvedAuth } from "./register-auth";
-import { normalizeModels, registerCatalog, sameModels, type PersistedModel, type PriceSource } from "./register-catalog";
+import { normalizeModels, registerCatalog, sameModels, type PersistedModel } from "./register-catalog";
 import { CatalogCache } from "./storage";
 
 export interface DiscoveryOptions {
@@ -27,14 +27,6 @@ interface Account {
   needsAuth: boolean;
 }
 
-function priceSource(method?: AgyAuth["method"]): PriceSource {
-  if (method === "gemini-api-key") return "google";
-  if (method === "agent-platform") return "google-vertex";
-  return undefined;
-}
-
-/** Only the active account can publish inventory, limits or sign-in status.
- * Serialize state changes, not the CLI lookup: a slow A must never block B. */
 export const registerDiscovery = Effect.fn("agy.discovery")(function* (
   ctx: Plugin.Context,
   env: NodeJS.ProcessEnv,
@@ -47,7 +39,7 @@ export const registerDiscovery = Effect.fn("agy.discovery")(function* (
   let epoch = 0;
 
   const models = () => active?.models ?? [];
-  yield* registerCatalog(ctx, models, () => priceSource(active?.method), () => active?.connection);
+  yield* registerCatalog(ctx, () => active);
   const reload = Effect.gen(function* () {
     yield* ctx.provider.reload();
     yield* ctx.model.reload();
@@ -123,8 +115,7 @@ export const registerDiscovery = Effect.fn("agy.discovery")(function* (
     return { auth: { ...auth, epoch: account.epoch }, discovery };
   }, gate.withPermit);
 
-  // Synchronous ACP notifications enter one scoped consumer. Closing the
-  // plugin also stops late notifications from warm, handed-over processes.
+  // A warm process can still deliver notifications from a previous connection.
   const updates = yield* Effect.acquireRelease(Queue.unbounded<Effect.Effect<void>>(), Queue.shutdown);
   yield* Effect.forkScoped(Effect.forever(Queue.take(updates).pipe(Effect.flatMap(gate.withPermit))));
   function update({ epoch }: AgyAuth, apply: (account: Account) => Effect.Effect<void>) {

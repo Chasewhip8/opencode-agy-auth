@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SIGNATURE_MAX_CHARS, toolSignature } from "../../src/acp/tool-signature";
+import { toolSignature } from "../../src/acp/tool-signature";
 
 const COMPRESS = {
   name: "compress",
@@ -86,11 +86,17 @@ describe("toolSignature", () => {
     );
   });
 
-  it("caps the signature length", () => {
+  it("collapses nested fields before truncating the signature", () => {
+    const nested = { type: "object", properties: { ["x".repeat(300)]: { type: "string" } } };
+    const inputSchema = { type: "object", properties: { nested, last: { type: "string" } } };
+    expect(toolSignature({ name: "big", inputSchema })).toBe("big(nested?: object, last?: string)");
+  });
+
+  it("caps a signature that still exceeds 300 characters after collapsing", () => {
     const properties: Record<string, unknown> = {};
     for (let i = 0; i < 60; i++) properties[`argument_${i}`] = { type: "object", properties: { inner: { type: "string" } } };
     const sig = toolSignature({ name: "big", inputSchema: { type: "object", properties } });
-    expect(sig.length).toBeLessThanOrEqual(SIGNATURE_MAX_CHARS);
+    expect(sig).toHaveLength(300);
     expect(sig.startsWith("big(argument_0?: object")).toBe(true);
     expect(sig.endsWith("...)")).toBe(true);
   });

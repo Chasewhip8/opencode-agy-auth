@@ -183,7 +183,7 @@ describe("fitPromptBlocks", () => {
 });
 
 describe("AgyAcpProcess", () => {
-  it("spawns_with_agent_args", async () => {
+  it("passes the agent arguments and bridge settings to agy", async () => {
     const t = setup([INIT]);
     await t.start();
     const start = t.entries().find((e) => e.kind === "start");
@@ -192,7 +192,7 @@ describe("AgyAcpProcess", () => {
     expect(start.env.AGY_ACP_BRIDGE_TOKEN).toBe("set");
   });
 
-  it("start_initializes", async () => {
+  it("initializes without advertising filesystem or terminal access", async () => {
     const t = setup([INIT]);
     const p = await t.start();
     const init = t.recv("initialize")[0].message.params;
@@ -206,12 +206,13 @@ describe("AgyAcpProcess", () => {
     expect(t.recv("authenticate")).toHaveLength(0);
   });
 
-  it("writes a redacted debug log of spawn, rpc traffic and exit when AGY_ACP_DEBUG=1", async () => {
+  it("logs process events and RPC traffic without dumping the environment", async () => {
     const file = path.join(mkdtempSync(path.join(os.tmpdir(), "agy-dbg-")), "debug.log");
     const t = setup([INIT], {}, {
       AGY_ACP_DEBUG: "1",
       AGY_ACP_DEBUG_FILE: file,
       AGY_ACP_BRIDGE_TOKEN: "sekret-tok-123",
+      UNRELATED_ENV_VAR: "not-for-the-log",
     });
     const p = await t.start();
     await p.dispose();
@@ -222,6 +223,7 @@ describe("AgyAcpProcess", () => {
     expect(text).toMatch(/ rpc< .*"protocolVersion":1/);
     expect(text).toMatch(/ exit code=/);
     expect(text).not.toContain("sekret-tok-123");
+    expect(text).not.toContain("not-for-the-log");
   });
 
   it("writes no debug log without AGY_ACP_DEBUG", async () => {
@@ -250,13 +252,13 @@ describe("AgyAcpProcess", () => {
     expect(text).not.toMatch(/first-half|second-half/);
   });
 
-  it("start_authenticates", async () => {
+  it("authenticates with the requested method", async () => {
     const t = setup([INIT, AUTH], { authMethod: "gemini-api-key" });
     await t.start();
     expect(t.recv("authenticate")[0].message.params).toEqual({ methodId: "gemini-api-key" });
   });
 
-  it("falls back from oauth-business to oauth-personal when agy omits oauth-business", async () => {
+  it("uses oauth-personal for business accounts when agy advertises unified login", async () => {
     const initUnified = {
       expect: "initialize",
       reply: {
@@ -269,7 +271,7 @@ describe("AgyAcpProcess", () => {
     expect(t.recv("authenticate")[0].message.params).toEqual({ methodId: "oauth-personal" });
   });
 
-  it("keeps oauth-business when advertised, omitted, or when oauth-personal is absent", async () => {
+  it("keeps oauth-business unless agy advertises unified login", async () => {
     const initLegacy = {
       expect: "initialize",
       reply: {
@@ -299,13 +301,13 @@ describe("AgyAcpProcess", () => {
     expect(keyOnly.recv("authenticate")[0].message.params).toEqual({ methodId: "oauth-business" });
   });
 
-  it("uses default spawn args when none given", async () => {
+  it("reports a missing agy executable", async () => {
     await expect(
       run(AgyAcpProcess.start({ binaryPath: "/nonexistent/agy-bin", cwd: os.tmpdir(), env: process.env })),
     ).rejects.toThrow(/ENOENT/);
   });
 
-  it("new_session_no_mcp_servers", async () => {
+  it("opens a session with the system prompt and no inline MCP servers", async () => {
     const t = setup([
       INIT,
       {
@@ -338,7 +340,7 @@ describe("AgyAcpProcess", () => {
     expect(res.models).toEqual([]);
   });
 
-  it("new_session_selects_model_tier_mode", async () => {
+  it("selects the requested model and resets the session mode to default", async () => {
     const t = setup([
       INIT,
       {
@@ -512,7 +514,7 @@ describe("AgyAcpProcess", () => {
     await expect(run(p.forkSession("empty", { cwd: "/w" }))).rejects.toThrow(/no sessionId/);
   });
 
-  it("startup_timeout", async () => {
+  it("times out when agy does not initialize", async () => {
     const t = setup([{ expect: "initialize" }], { startupTimeoutMs: 50 });
     await expect(run(AgyAcpProcess.start(t.opts))).rejects.toThrow(/did not start within/);
   });
@@ -578,7 +580,7 @@ describe("AgyAcpProcess", () => {
     await expect(run(p.prompt(sessionId, []))).resolves.toEqual({ stopReason: "end_turn", usage: { inputTokens: 3 } });
   });
 
-  it("idle_kill and touch postpones it", async () => {
+  it("postpones idle shutdown on activity", async () => {
     const t = setup([INIT], { idleTimeoutMs: 300 });
     const p = await t.start();
     await sleep(200);
@@ -589,7 +591,7 @@ describe("AgyAcpProcess", () => {
     expect(typeof exit.stderrTail).toBe("string");
   });
 
-  it("idle timer does not fire during prompt", async () => {
+  it("keeps the process alive during a prompt", async () => {
     const t = setup(
       [INIT, { expect: "session/prompt", delayMs: 400, reply: { stopReason: "end_turn", usage: { inputTokens: 3 } } }],
       { idleTimeoutMs: 100 },
@@ -633,7 +635,7 @@ describe("AgyAcpProcess", () => {
     expect(t.recv("session/prompt")[0].message.params.prompt).toEqual(blocks);
   });
 
-  it("replaces unadvertised media blocks with text notes", async () => {
+  it("keeps images but replaces audio and files with notes when capabilities are missing", async () => {
     const t = setup([INIT, { expect: "session/prompt", reply: { stopReason: "end_turn" } }]);
     const p = await t.start();
     await run(p.prompt("s1", [
@@ -648,16 +650,16 @@ describe("AgyAcpProcess", () => {
     ]);
   });
 
-  it("exit_rejects_inflight", async () => {
+  it("rejects a pending prompt with stderr and the exit code", async () => {
     const t = setup([INIT, { expect: "session/prompt", stderr: "boom", exit: 3 }]);
     const p = await t.start();
-    await expect(run(p.prompt("s1", []))).rejects.toThrow(/boom/);
+    await expect(run(p.prompt("s1", []))).rejects.toThrow(/code 3.*boom/);
     const exit = await p.exited;
     expect(exit.code).toBe(3);
     expect(exit.stderrTail).toContain("boom");
   });
 
-  it("routes updates by session and unsubscribes", async () => {
+  it("routes updates to other subscribers even when one throws", async () => {
     const update = (sid: string, text: string) => ({
       method: "session/update",
       params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } },
@@ -673,11 +675,11 @@ describe("AgyAcpProcess", () => {
     ]);
     const p = await t.start();
     const got: unknown[] = [];
-    const off = p.onUpdate("a", (u) => {
-      if (u.sessionUpdate === "agent_message_chunk") got.push(u.content.text);
-    });
     p.onUpdate("a", () => {
       throw new Error("faulty");
+    });
+    const off = p.onUpdate("a", (u) => {
+      if (u.sessionUpdate === "agent_message_chunk") got.push(u.content.text);
     });
     await run(p.prompt("a", []));
     expect(got).toEqual(["1", "2"]);
@@ -686,7 +688,7 @@ describe("AgyAcpProcess", () => {
     expect(got).toEqual(["1", "2"]);
   });
 
-  it("cancel notifies and closeSession requests", async () => {
+  it("sends cancel as a notification and tolerates an already closed session", async () => {
     const t = setup([
       INIT,
       { expect: "session/close", reply: {} },
@@ -696,8 +698,9 @@ describe("AgyAcpProcess", () => {
     p.cancel("s1");
     await run(p.closeSession("s1"));
     await run(p.closeSession("s1"));
-    await sleep(20);
-    expect(t.recv("session/cancel")[0].message.params).toEqual({ sessionId: "s1" });
+    const cancel = t.recv("session/cancel")[0].message;
+    expect(cancel.id).toBeUndefined();
+    expect(cancel.params).toEqual({ sessionId: "s1" });
     expect(t.recv("session/close")).toHaveLength(2);
   });
 
@@ -827,7 +830,7 @@ describe("AgyAcpProcess", () => {
     t.entries().find((e) => e.kind === "recv" && e.message.id === "agent-1" && e.message.method === undefined).message
       .result;
 
-  it("permission_dispatch to handler", async () => {
+  it("returns the permission handler's choice to agy", async () => {
     const t = setup(permStep);
     const p = await t.start();
     let seen: AcpPermissionRequest | undefined;
@@ -970,7 +973,10 @@ describe("AgyProcessPool", () => {
     const failing = pool.acquire("x", "f", async () => Promise.reject(new Error("e")));
     await pool.release("x");
     await expect(failing).rejects.toThrow("e");
-    // fingerprint change over a failed previous create still creates
+  });
+
+  it("acquires a new fingerprint even if the pending creation fails", async () => {
+    const pool = new AgyProcessPool<ReturnType<typeof entry>>();
     const bad = pool.acquire("y", "f1", async () => Promise.reject(new Error("e")));
     const next = pool.acquire("y", "f2", async () => entry("n"));
     await expect(bad).rejects.toThrow("e");
@@ -988,7 +994,7 @@ describe("AgyProcessPoolRegistry", () => {
     vi.useRealTimers();
   });
 
-  it("keeps warm pool alive across detach + re-attach within handoverMs", async () => {
+  it("lets a new owner reuse warm sessions during handover", async () => {
     vi.useFakeTimers();
     const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
     const h1 = registry.attach();
@@ -1005,7 +1011,7 @@ describe("AgyProcessPoolRegistry", () => {
     expect(warm.disposed).toBe(0);
     expect(h2.pool.get("s1")).toBe(warm);
 
-    await h2.detach(true);
+    await h2.detach("shutdown");
     expect(warm.disposed).toBe(1);
   });
 
@@ -1015,7 +1021,7 @@ describe("AgyProcessPoolRegistry", () => {
     const h1 = registry.attach();
     const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
 
-    await h1.detach(false);
+    await h1.detach();
     await vi.advanceTimersByTimeAsync(HANDOVER_TIMEOUT_MS - 1);
     expect(warm.disposed).toBe(0);
 
@@ -1024,100 +1030,86 @@ describe("AgyProcessPoolRegistry", () => {
     expect(h1.pool.get("s1")).toBeUndefined();
   });
 
-  it("disposes immediately when detach(true) is called", async () => {
+  it("disposes immediately when the last owner shuts down", async () => {
     const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(60_000);
     const h1 = registry.attach();
     const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
 
-    await h1.detach(true);
+    await h1.detach("shutdown");
     expect(warm.disposed).toBe(1);
     expect(h1.pool.get("s1")).toBeUndefined();
   });
 
-  it("detach is idempotent and detach(true) cancels pending handover from earlier detach(false)", async () => {
+  it("counts each owner once and lets the last owner cancel its handover on shutdown", async () => {
     vi.useFakeTimers();
     const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
     const h1 = registry.attach();
     const h2 = registry.attach();
     const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
 
-    // Calling detach(false) twice on h1 must not decrement owners twice.
-    await h1.detach(false);
-    await h1.detach(false);
+    await h1.detach();
+    await h1.detach();
     await vi.advanceTimersByTimeAsync(2_000);
     expect(warm.disposed).toBe(0);
 
-    // Detaching h2 starts handover; calling detach(true) on h2 cancels the timer and disposes immediately.
-    await h2.detach(false);
+    await h2.detach();
     expect(warm.disposed).toBe(0);
-    await Promise.all([h2.detach(true), h2.detach(true)]);
+    await Promise.all([h2.detach("shutdown"), h2.detach("shutdown")]);
     expect(warm.disposed).toBe(1);
   });
 
-  it("detach(true) does not dispose the pool while another owner is still attached", async () => {
+  it("keeps the pool alive while another owner is attached", async () => {
     vi.useFakeTimers();
     const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
     const h1 = registry.attach();
     const h2 = registry.attach();
     const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
 
-    await h1.detach(true);
+    await h1.detach("shutdown");
     expect(warm.disposed).toBe(0);
     await vi.advanceTimersByTimeAsync(2_000);
     expect(warm.disposed).toBe(0);
 
-    await h2.detach(true);
+    await h2.detach("shutdown");
     expect(warm.disposed).toBe(1);
   });
 
-  it("stale handle detach(true) after a newer attach does not disrupt the newer owner's handover", async () => {
+  it("ignores shutdown from an owner replaced during handover", async () => {
     vi.useFakeTimers();
     const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
     const h1 = registry.attach();
     const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
-    await h1.detach(false);
+    await h1.detach();
 
     const h2 = registry.attach();
-    await h2.detach(false);
+    await h2.detach();
 
-    // Stale h1 calling detach(true) must not cancel h2's handover window.
-    await h1.detach(true);
+    await h1.detach("shutdown");
     expect(warm.disposed).toBe(0);
 
     await vi.advanceTimersByTimeAsync(1_000);
     expect(warm.disposed).toBe(1);
   });
 
-  it("detach(true) after prior detach while owners > 0 does not steal another owner's handover", async () => {
-    vi.useFakeTimers();
-    // Case A: h1.detach(true) -> h2.detach(false) -> repeat h1.detach(true)
-    const regA = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
-    const a1 = regA.attach();
-    const a2 = regA.attach();
-    const warmA = await a1.pool.acquire("s1", "fp", async () => entry("warmA"));
+  it.each(["handover", "shutdown"] as const)(
+    "an owner detached for %s cannot cancel another owner's handover",
+    async (reason) => {
+      vi.useFakeTimers();
+      const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
+      const first = registry.attach();
+      const last = registry.attach();
+      const warm = await first.pool.acquire("s1", "fp", async () => entry("warm"));
 
-    await a1.detach(true);
-    await a2.detach(false);
-    await a1.detach(true);
-    expect(warmA.disposed).toBe(0);
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(warmA.disposed).toBe(1);
+      await first.detach(reason);
+      await last.detach();
+      await first.detach("shutdown");
+      expect(warm.disposed).toBe(0);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(warm.disposed).toBe(1);
+    },
+  );
 
-    // Case B: h1.detach(false) -> h2.detach(false) -> h1.detach(true)
-    const regB = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
-    const b1 = regB.attach();
-    const b2 = regB.attach();
-    const warmB = await b1.pool.acquire("s1", "fp", async () => entry("warmB"));
-
-    await b1.detach(false);
-    await b2.detach(false);
-    await b1.detach(true);
-    expect(warmB.disposed).toBe(0);
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(warmB.disposed).toBe(1);
-  });
-
-  it("disposes newly acquired sessions when attach and detach(true) occur during an in-flight disposeAll", async () => {
+  it("disposes new sessions even while a previous shutdown is pending", async () => {
     const registry = new AgyProcessPoolRegistry<PoolEntry>(1_000);
     let resolveS1!: () => void;
     let s1Disposed = 0;
@@ -1137,13 +1129,12 @@ describe("AgyProcessPoolRegistry", () => {
 
     const h1 = registry.attach();
     await h1.pool.acquire("s1", "fp", async () => s1);
-    const d1 = h1.detach(true);
+    const d1 = h1.detach("shutdown");
     await vi.waitFor(() => expect(s1Disposed).toBe(1));
 
-    // While s1's dispose is still in flight, a new owner attaches, acquires s2, and detaches immediately.
     const h2 = registry.attach();
     await h2.pool.acquire("s2", "fp", async () => s2);
-    const d2 = h2.detach(true);
+    const d2 = h2.detach("shutdown");
     await vi.waitFor(() => expect(s2Disposed).toBe(1));
     expect(h2.pool.get("s2")).toBeUndefined();
 
@@ -1163,7 +1154,7 @@ describe("AgyProcessPoolRegistry", () => {
       const h1 = registry.attach();
       vi.spyOn(h1.pool, "disposeAll").mockRejectedValueOnce(new Error("timer dispose boom"));
 
-      await h1.detach(false);
+      await h1.detach();
       await vi.advanceTimersByTimeAsync(50);
       expect(unhandled).toEqual([]);
     } finally {

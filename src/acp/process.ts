@@ -59,13 +59,10 @@ function mediaNote(kind: string, mimeType: string): AcpContentBlock {
   return { type: "text", text: `[${kind} omitted: ${mimeType} not supported by this agy version]` };
 }
 
-/**
- * Replaces media blocks the agent did not advertise with short text notes. Images
- * stay as before when the agent reports no prompt capabilities (agy older than 1.5.27).
- */
 export function fitPromptBlocks(blocks: AcpContentBlock[], caps: AcpPromptCapabilities | undefined): AcpContentBlock[] {
   return blocks.map((b) => {
-    if (b.type === "image" && caps && caps.image === false) return mediaNote("image", b.mimeType);
+    // Older agy versions accepted images before advertising prompt capabilities.
+    if (b.type === "image" && caps?.image === false) return mediaNote("image", b.mimeType);
     if (b.type === "audio" && caps?.audio !== true) return mediaNote("audio", b.mimeType);
     if (b.type === "resource" && caps?.embeddedContext !== true) return mediaNote("file", b.resource.mimeType);
     return b;
@@ -125,22 +122,17 @@ export function readPackageVersion(fromUrl: string = import.meta.url): string {
       try {
         const parsed = decodePackage(readFileSync(path.join(dir, "package.json"), "utf8"));
         if (Option.isSome(parsed) && parsed.value.version.trim()) return parsed.value.version.trim();
-      } catch {
-        // Walk up to the parent directory.
-      }
+      } catch {}
       const parent = path.dirname(dir);
       if (parent === dir) break;
       dir = parent;
     }
-  } catch {
-    // Invalid module URL; fall back to default version.
-  }
+  } catch {}
   return "0.0.0";
 }
 
 const CLIENT_VERSION = readPackageVersion();
 
-/** Returns a copy of `base` carrying the credential agy should use for `authMethod`. */
 export function applyAgyAuthEnv(
   base: NodeJS.ProcessEnv,
   o: { authMethod: AgyAuthMethod; apiKey?: string },
@@ -167,11 +159,7 @@ export function buildAgyEnv(
   return env;
 }
 
-/**
- * Maps legacy `oauth-business` to `oauth-personal` when agy's `initialize`
- * advertises unified Google login (`oauth-personal` without `oauth-business`,
- * agy >= 1.5.29). Leaves all other requests untouched.
- */
+// agy 1.5.29 unified both Google logins under oauth-personal.
 function resolveAuthMethod(
   requested: AgyAuthMethod | undefined,
   advertised: AcpInitializeResult["authMethods"],
@@ -203,8 +191,7 @@ const stopChild = Effect.fnUntraced(function* (
   for (const signal of ["SIGTERM", "SIGKILL"] as const) {
     if (Deferred.isDoneUnsafe(exited)) return;
     child.kill(signal);
-    // Keep the finalizer masked: an interrupted startup must still await exit
-    // or escalate to SIGKILL. The timeout races the wait in separate fibers.
+    // Even an interrupted startup must wait for exit or escalate to SIGKILL.
     const exit = yield* Effect.timeoutOption(Deferred.await(exited), KILL_GRACE_MS);
     if (Option.isSome(exit)) return;
   }
@@ -240,7 +227,6 @@ export class AgyAcpProcess {
     this.closeTimeoutMs = opts.closeTimeoutMs ?? SESSION_CLOSE_TIMEOUT_MS;
     this.exited = Effect.runPromise(Deferred.await(exited));
 
-    // Opt-in diagnostics (AGY_ACP_DEBUG=1). Never logs the environment; known secrets are redacted.
     const debug = createAgyDebugLog(opts.env, [
       opts.env[BRIDGE_TOKEN_ENV], opts.env[AGY_API_KEY_ENV], opts.env[AGY_API_KEY_OVERRIDE_ENV],
     ]);
@@ -255,8 +241,7 @@ export class AgyAcpProcess {
     child.stderr.on("data", (chunk: string) => {
       stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_BYTES);
       if (!debug) return;
-      // A secret may straddle data events. Redact whole lines, without retaining
-      // an unbounded partial line from a misbehaving agent.
+      // A secret can span chunks, so redact whole lines or omit them.
       const lines = chunk.split("\n");
       for (const [i, line] of lines.entries()) {
         if (partialLine !== undefined) {
@@ -272,8 +257,7 @@ export class AgyAcpProcess {
     // Wait for child.close rather than stdout EOF so pending requests see stderr and the exit code.
     const input = new PassThrough();
     child.stdout.pipe(input, { end: false });
-    // A write already queued when the scope closes can still emit EPIPE after
-    // the connection has detached its listeners. The process owns this pipe.
+    // Queued writes can emit EPIPE after the connection removes its listeners.
     child.stdin.on("error", () => {});
     this.conn = new JsonRpcConnection(
       input,
@@ -305,9 +289,7 @@ export class AgyAcpProcess {
       for (const handler of [...handlers]) {
         try {
           handler(decoded.value.update);
-        } catch {
-          // A faulty handler must not break routing.
-        }
+        } catch {}
       }
     });
     this.conn.onRequest("session/request_permission", (params) => {
@@ -323,8 +305,7 @@ export class AgyAcpProcess {
   }
 
   static start(opts: AgyProcessOptions): Effect.Effect<AgyAcpProcess, Error> {
-    // Each execution owns a fresh scope. Mask the spawn/listener handoff, but
-    // allow interruption throughout the handshake, even inside acquireRelease.
+    // Interruption between spawn and listener setup would leave an untracked child.
     return Effect.flatMap(Scope.make(), (scope) =>
       AgyAcpProcess.startInScope(opts, scope).pipe(
         Scope.provide(scope),
@@ -420,18 +401,11 @@ export class AgyAcpProcess {
     return this.openSession({ method: "session/new" }, p);
   }
 
-  /**
-   * Reattaches a session agy persisted earlier (`session/resume` replays no history and keeps the
-   * prompt cache). Rejects when agy no longer knows the session.
-   */
+  // agy resumes without replaying history, preserving the prompt cache.
   resumeSession(sessionId: string, p: NewSessionParams): Effect.Effect<NewSessionResult, Error> {
     return this.openSession({ method: "session/resume", sessionId }, p);
   }
 
-  /**
-   * Forks a persisted agy session into a new session UUID that starts with a copy of its
-   * structured history. Rejects when agy does not know the source session or returns no id.
-   */
   forkSession(sourceSessionId: string, p: NewSessionParams): Effect.Effect<NewSessionResult, Error> {
     return this.openSession({ method: "session/fork", sessionId: sourceSessionId }, p);
   }
@@ -498,7 +472,6 @@ export class AgyAcpProcess {
   closeSession(sessionId: string): Effect.Effect<void, Error> {
     return Effect.suspend(() => {
       this.updateHandlers.delete(sessionId);
-      // Best effort: the session may already be gone.
       return Effect.ignore(this.rpc("session/close", { sessionId }, this.closeTimeoutMs));
     });
   }
@@ -530,7 +503,6 @@ export class AgyAcpProcess {
 export interface PoolEntry {
   readonly fingerprint?: string;
   dispose(): Promise<void>;
-  /** Optional: called once the entry can no longer serve requests; the pool then drops it. */
   onDead?(listener: () => void): void;
 }
 
@@ -584,15 +556,9 @@ export class AgyProcessPool<T extends PoolEntry> {
 
 export interface PoolAttachment<T extends PoolEntry> {
   readonly pool: AgyProcessPool<T>;
-  detach(immediate?: boolean): Promise<void>;
+  detach(reason?: "handover" | "shutdown"): Promise<void>;
 }
 
-/**
- * Ref-counted owner registry for a shared `AgyProcessPool`. Keeps warm
- * processes alive for `handoverMs` after the last non-immediate detach so
- * plugin reloads can adopt them, while `detach(true)` disposes immediately
- * once no other owner remains attached.
- */
 export class AgyProcessPoolRegistry<T extends PoolEntry> {
   readonly pool = new AgyProcessPool<T>();
   private owners = 0;
@@ -607,38 +573,26 @@ export class AgyProcessPoolRegistry<T extends PoolEntry> {
     this.owners++;
     this.attachEpoch++;
     let detached = false;
-    let handoverEpoch: number | undefined;
-    let immediatePromise: Promise<void> | undefined;
+    let lastOwnerEpoch: number | undefined;
+    let shutdown: Promise<void> | undefined;
 
     return {
       pool: this.pool,
-      detach: (immediate = false): Promise<void> => {
+      detach: (reason = "handover"): Promise<void> => {
         if (!detached) {
           detached = true;
           this.owners--;
-          if (this.owners > 0) {
-            if (immediate) immediatePromise = Promise.resolve();
-            return Promise.resolve();
-          }
-          if (immediate) {
-            this.cancelHandover();
-            immediatePromise = this.disposePool();
-            return immediatePromise;
-          }
-          handoverEpoch = this.attachEpoch;
-          this.armHandover();
-          return Promise.resolve();
+          if (this.owners > 0) return Promise.resolve();
+          lastOwnerEpoch = this.attachEpoch;
+          if (reason === "handover") this.armHandover();
         }
 
-        if (!immediate) return Promise.resolve();
-        if (immediatePromise) return immediatePromise;
-
-        if (handoverEpoch !== undefined && handoverEpoch === this.attachEpoch && this.owners === 0) {
-          this.cancelHandover();
-          immediatePromise = this.disposePool();
-          return immediatePromise;
-        }
-        return Promise.resolve();
+        if (reason !== "shutdown") return Promise.resolve();
+        if (shutdown) return shutdown;
+        if (lastOwnerEpoch !== this.attachEpoch) return Promise.resolve();
+        this.cancelHandover();
+        shutdown = this.disposePool();
+        return shutdown;
       },
     };
   }

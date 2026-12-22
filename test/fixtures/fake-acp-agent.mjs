@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-// Fake ACP agent used by tests. Reads a scenario (JSON list of steps) from
-// FAKE_ACP_SCENARIO, speaks NDJSON JSON-RPC over stdio, and logs what it saw
-// to FAKE_ACP_LOG (NDJSON). See task brief for the step schema.
 import { appendFileSync, readFileSync } from "node:fs";
 import readline from "node:readline";
 
@@ -11,7 +8,7 @@ const ENV_KEYS = ["AGY_ACP_BRIDGE_URL", "AGY_ACP_BRIDGE_TOKEN", "GEMINI_API_KEY"
 
 const logPath = process.env.FAKE_ACP_LOG;
 const rawScenario = process.env.FAKE_ACP_SCENARIO ? JSON.parse(readFileSync(process.env.FAKE_ACP_SCENARIO, "utf8")) : [];
-// `{ runs: [steps, steps, ...] }` gives each successive agent process its own steps.
+// A shared log tells a restarted agent which scenario run to use.
 const priorStarts = (() => {
   try {
     return readFileSync(logPath, "utf8")
@@ -40,8 +37,6 @@ for (const key of ENV_KEYS) {
 }
 log({ kind: "start", argv: process.argv.slice(2), cwd: process.cwd(), env });
 
-// ---- agent -> client requests -------------------------------------------
-
 let agentRequestId = 0;
 const agentPending = new Map();
 
@@ -52,8 +47,6 @@ function agentRequest(method, params) {
     send({ jsonrpc: "2.0", id, method, params });
   });
 }
-
-// ---- bridge (MCP over HTTP) ---------------------------------------------
 
 let bridgeSession;
 let mcpId = 0;
@@ -98,8 +91,6 @@ async function bridgeStartup() {
   }
 }
 
-// ---- scenario steps -----------------------------------------------------
-
 function sessionUpdate(sessionId, update) {
   send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
 }
@@ -116,9 +107,6 @@ async function permission(sessionId, toolCallId) {
   return res?.outcome?.outcome === "selected" ? res.outcome.optionId : "cancelled";
 }
 
-// Returns true when the turn was ended early (permission cancelled).
-// All tool_call updates are sent first, then permissions one by one, then the
-// allowed MCP calls run concurrently (a single call is the degenerate case).
 async function runCallMcps(sessionId, calls) {
   const prepared = calls.map((callMcp, i) => ({
     callMcp,
@@ -213,8 +201,6 @@ async function runStep(step, message) {
     await sleep(1000);
   }
 }
-
-// ---- main loop ----------------------------------------------------------
 
 const queue = [];
 let wake;

@@ -33,7 +33,7 @@ async function makeExe(name: string, mode = 0o755): Promise<string> {
 }
 
 describe("compareVersions", () => {
-  it("compares", () => {
+  it("compares version components numerically and treats missing parts as zero", () => {
     expect(compareVersions("1.5.10", "1.5.10")).toBe(0);
     expect(compareVersions("1.5.10", "1.5.9")).toBeGreaterThan(0);
     expect(compareVersions("1.4.99", "1.5.0")).toBeLessThan(0);
@@ -121,7 +121,6 @@ describe("resolveAgyPath", () => {
       };
       expect(await resolveAgyPath(env, "win32")).toBe(exe);
 
-      // Also skips shims on PATH and falls back to LOCALAPPDATA when no PATH entry has agy.exe/.com.
       const localAppData = path.join(dir, "localappdata");
       const localBin = path.join(localAppData, "agy", "bin");
       await mkdir(localBin, { recursive: true });
@@ -134,7 +133,6 @@ describe("resolveAgyPath", () => {
         ),
       ).toBe(fallbackExe);
 
-      // Without any .exe/.com anywhere, returns null rather than selecting shims or bare agy.
       expect(await resolveAgyPath({ PATH: shimDir, PATHEXT: ".CMD;.BAT;.VBS;.EXE" }, "win32")).toBeNull();
     } finally {
       await rm(shimDir, { recursive: true, force: true });
@@ -165,7 +163,7 @@ describe("resolveAgyPath", () => {
     const base = path.join(dir, "custom-agy");
     expect(await resolveAgyPath({ OPENCODE_AGY_PATH: base, PATH: "", PATHEXT: ".CMD;.EXE" }, "win32")).toBe(exe);
 
-    // When override already ends with a PATHEXT extension and does not exist, fall back cleanly.
+    await makeExe("missing.EXE.exe", 0o644);
     expect(
       await resolveAgyPath(
         { OPENCODE_AGY_PATH: path.join(dir, "missing.EXE"), PATH: "", PATHEXT: ".EXE;.CMD" },
@@ -247,7 +245,7 @@ describe("probeAgy", () => {
     expect((r as { error: string }).error).toMatch(/version/i);
   });
 
-  it("uses defaultExec and process env defaults", async () => {
+  it("reports an unrecognized version from the configured executable", async () => {
     const p = await makeExe("agy");
     const r = await probeAgy({ OPENCODE_AGY_PATH: p });
     expect(r.status).toBe("failed");
@@ -255,10 +253,10 @@ describe("probeAgy", () => {
 });
 
 describe("defaultExec", () => {
-  it("runs a binary without a shell", async () => {
-    const p = await makeExe("echoer");
-    const r = await defaultExec(p, [], { env: { PATH: "/usr/bin:/bin" } });
-    expect(r.stdout).toContain("hi");
+  it("passes arguments literally without shell expansion", async () => {
+    const value = "one argument with $VARIABLE";
+    const r = await defaultExec(process.execPath, ["-p", "process.argv[1]", value], { env: { VARIABLE: "expanded" } });
+    expect(r.stdout.trim()).toBe(value);
   });
 
   it("works without opts", async () => {
@@ -305,8 +303,8 @@ function modelsLine(models: unknown[]): string {
 }
 
 describe("parseAgyModelsOutput", () => {
-  it("parses the command_result line", () => {
-    const models = parseAgyModelsOutput(MODELS_STDOUT);
+  it("reads models from the first command_result with a model list", () => {
+    const models = parseAgyModelsOutput(MODELS_STDOUT + modelsLine([]));
     expect(models).toHaveLength(6);
     expect(models?.[0]).toEqual({ modelId: "gemini-3.8-flash-high", name: "Gemini 3.8 Flash (High)" });
   });
@@ -339,7 +337,7 @@ describe("parseAgyModelsOutput", () => {
 });
 
 describe("listAgyModels", () => {
-  it("runs exec(agyPath, [--output-format, stream-json, models]) with MODELS_EXEC_TIMEOUT_MS", async () => {
+  it("requests the streaming model list with the discovery timeout", async () => {
     const calls: Array<{ file: string; args: string[]; env?: NodeJS.ProcessEnv; timeoutMs?: number }> = [];
     const env = { HOME: "/h" };
     const result = await listAgyModels("/bin/agy", env, async (file, args, opts) => {
