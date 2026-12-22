@@ -7,6 +7,13 @@ export default defineConfig({
       OPENCODE_HEADLESS: "1",
     },
     include: ["test/**/*.test.ts"],
+    globalSetup: "./test/fixtures/build-bridge.ts",
+    watchTriggerPatterns: [
+      {
+        pattern: /packages\/agy\//,
+        testsToRun: () => ["test/bridge/install.test.ts", "test/bridge/proxy.test.ts"],
+      },
+    ],
     passWithNoTests: false,
     coverage: {
       provider: "v8",

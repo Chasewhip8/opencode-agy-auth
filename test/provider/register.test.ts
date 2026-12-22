@@ -222,11 +222,17 @@ describe("account-scoped discovery", () => {
   });
 
   it("interrupts pending discovery and discards post-disposal callbacks", async () => {
+    const started = Promise.withResolvers<void>();
     const stopped = vi.fn();
     const h = await start({
-      startupMs: 5,
-      listModels: () => Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(stopped))),
+      startupMs: 0,
+      listModels: () =>
+        Effect.callback<never>(() => {
+          started.resolve();
+          return Effect.sync(stopped);
+        }),
     });
+    await started.promise;
     const auth = await Effect.runPromise(h.deps.auth());
     await h.close();
     expect(stopped).toHaveBeenCalledOnce();

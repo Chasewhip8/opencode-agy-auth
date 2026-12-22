@@ -80,7 +80,7 @@ const bridgePath = Effect.fnUntraced(function* (file: string) {
   return info;
 });
 
-const proxy = "bridge-proxy.mts";
+const proxy = "bridge-proxy.mjs";
 const privateFile = { mode: 0o600, flag: "wx" };
 
 const readTemplate = Effect.fnUntraced(function* (templateDir: string) {
@@ -95,7 +95,7 @@ const readTemplate = Effect.fnUntraced(function* (templateDir: string) {
   );
   yield* bridgePath(path.join(templateDir, "agents"));
   const files: Record<string, string> = { "plugin.json": manifest };
-  for (const name of [proxy, `agents/${AGY_AGENT_NAME}.md`, `agents/${AGY_SIDE_AGENT_NAME}.md`]) {
+  for (const name of [proxy, "LICENSE", `agents/${AGY_AGENT_NAME}.md`, `agents/${AGY_SIDE_AGENT_NAME}.md`]) {
     files[name] = yield* read(name);
   }
   return { version, files };

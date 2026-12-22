@@ -20,5 +20,5 @@
     "forceConsistentCasingInFileNames": true,
     "types": ["node"]
   },
-  "include": ["packages/**/*.ts", "packages/**/*.mts", "test/**/*.ts", "vitest.config.ts"]
+  "include": ["packages/**/*.ts", "test/**/*.ts", "vitest.config.ts"]
 }

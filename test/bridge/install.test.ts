@@ -158,7 +158,7 @@ describe("installed MCP configuration", () => {
     const { dir } = await ensureAgyPlugin({ ...base(), nodePath: "/usr/bin/node" });
     expect(path.dirname(dir)).toBe(path.join(dataDir, "agy-plugin"));
     const cfg = JSON.parse(fs.readFileSync(path.join(dir, "mcp_config.json"), "utf8"));
-    const proxy = path.resolve(dir, "bridge-proxy.mts");
+    const proxy = path.resolve(dir, "bridge-proxy.mjs");
     expect(cfg.mcpServers).toEqual({ bridge: { command: "/usr/bin/node", args: [proxy] } });
     expect(fs.existsSync(proxy)).toBe(true);
     expect(fs.existsSync(path.join(dir, "agents", "opencode-side.md"))).toBe(true);
@@ -289,7 +289,7 @@ describe("ensureAgyPlugin", () => {
     async (fixture) => {
       const templateDir = path.join(tmp, "immutable");
       fs.cpSync(agyPluginTemplateDir(), templateDir, { recursive: true });
-      const files = ["plugin.json", "bridge-proxy.mts", "agents/opencode.md", "agents/opencode-side.md"];
+      const files = ["plugin.json", "bridge-proxy.mjs", "LICENSE", "agents/opencode.md", "agents/opencode-side.md"];
       const placeholder = path.join(templateDir, "mcp_config.json");
       const original = Buffer.from("Not the generated MCP configuration");
       fs.writeFileSync(placeholder, original);
@@ -322,7 +322,7 @@ describe("ensureAgyPlugin", () => {
         expect(mode(config)).toBe(0o600);
         expect(JSON.parse(fs.readFileSync(config, "utf8")).mcpServers.bridge).toEqual({
           command: process.execPath,
-          args: [path.join(dir, "bridge-proxy.mts")],
+          args: [path.join(dir, "bridge-proxy.mjs")],
           env: { BUN_BE_BUN: "1" },
         });
         for (const name of files) {
@@ -456,7 +456,7 @@ describe("ensureAgyPlugin", () => {
     fs.rmSync(logPath, { force: true });
     const r = await ensureAgyPlugin(base());
     expect(r.status).toBe("updated");
-    expect(fs.existsSync(path.join(r.dir, "bridge-proxy.mts"))).toBe(true);
+    expect(fs.existsSync(path.join(r.dir, "bridge-proxy.mjs"))).toBe(true);
     expect(log().some((l) => l.startsWith("plugin install "))).toBe(true);
   });
 
@@ -466,7 +466,7 @@ describe("ensureAgyPlugin", () => {
     const second = await ensureAgyPlugin(base());
     expect(second.status).toBe("updated");
     expect(second.dir).not.toBe(first.dir);
-    expect(fs.existsSync(path.join(first.dir, "bridge-proxy.mts"))).toBe(true);
+    expect(fs.existsSync(path.join(first.dir, "bridge-proxy.mjs"))).toBe(true);
     expect(fs.existsSync(path.join(first.dir, "mcp_config.json"))).toBe(false);
     expect(mode(path.join(second.dir, "mcp_config.json"))).toBe(0o600);
   });

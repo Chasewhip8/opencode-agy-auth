@@ -10,12 +10,14 @@
   "main": "./dist/index.js",
   "exports": "./dist/index.js",
   "imports": {
-    "#agy-manifest": "./packages/agy/plugin.json"
+    "#agy-manifest": "./dist/agy/plugin.json"
   },
-  "files": ["dist", "packages/agy"],
+  "files": ["dist"],
   "scripts": {
-    "build": "bun build packages/opencode/index.ts packages/opencode/provider/sdk-placeholder.ts --outdir dist --entry-naming '[name].[ext]' --target node --format esm --external effect --external 'effect/*' --external @opencode/plugin --external '@opencode/plugin/*'",
-    "format": "prettier --write 'packages/**/*.{ts,mts}' 'test/**/*.{ts,mjs}' vitest.config.ts",
+    "build": "bun run build:opencode && bun run build:agy",
+    "build:opencode": "bun build packages/opencode/index.ts packages/opencode/provider/sdk-placeholder.ts --outdir dist --entry-naming '[name].[ext]' --target node --format esm --external effect --external 'effect/*' --external @opencode/plugin --external '@opencode/plugin/*'",
+    "build:agy": "bun build packages/agy/bridge-proxy.ts --target node --format esm --minify --outfile dist/agy/bridge-proxy.mjs && cp -R packages/agy/agents packages/agy/plugin.json node_modules/effect/LICENSE dist/agy/",
+    "format": "prettier --write 'packages/**/*.ts' 'test/**/*.{ts,mjs}' vitest.config.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
