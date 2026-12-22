@@ -395,11 +395,11 @@ describe("registerCatalog", () => {
 
     expect(order).toEqual([
       `provider:${AGY_ACP_PROVIDER_ID}`,
-      "model:claude-opus-5-5-high",
-      "model:gemini-4-neon-high",
+      "model:claude-opus-5-5",
+      "model:gemini-4-neon",
     ]);
     expect(providers.get(AGY_ACP_PROVIDER_ID).package).toBe("aisdk:x");
-    const claude = models.get(`${AGY_ACP_PROVIDER_ID}/claude-opus-5-5-high`);
+    const claude = models.get(`${AGY_ACP_PROVIDER_ID}/claude-opus-5-5`);
     expect(claude.family).toBe("claude");
     expect(claude.limit).toEqual({ context: DEFAULT_CONTEXT_LIMIT, output: 65_536 });
 

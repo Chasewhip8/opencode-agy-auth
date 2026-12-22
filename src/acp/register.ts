@@ -14,6 +14,7 @@ import { createAgyDebugLog } from "./debug";
 import { resolveSoftTimeoutMs } from "./tool-timeout";
 import { AgyAcpError, type AgyErrorCode } from "./errors";
 import { AgyAcpLanguageModel, type AgyAcpDeps, type LiveSession } from "./language-model";
+import { catalogModels } from "./model-variants";
 import { AgyProcessPool, applyAgyAuthEnv, type AcpModelInfo } from "./process";
 import {
   publishStatus,
@@ -369,7 +370,19 @@ export async function registerAgyAcpProvider(
           }
         }
         const modelDeps: AgyAcpDeps = { ...deps, softTimeoutMs: timeout.ms };
-        event.sdk = { languageModel: (modelId: string) => new AgyAcpLanguageModel(modelId, modelDeps) };
+        // OpenCode merges variant settings before caching the SDK. Only the wire
+        // ID varies; all levels share the same session store and process pool.
+        const agyModelId = event.model?.settings?.agyModelId;
+        event.sdk = {
+          languageModel: (modelId: string) => {
+            if (typeof agyModelId !== "string") return new AgyAcpLanguageModel(modelId, modelDeps);
+            const model = catalogModels(registry.list()).get(modelId);
+            if (!model?.thinking?.levels.some((level) => level.model.modelId === agyModelId)) {
+              throw new Error(`agy model ${agyModelId} is not available for ${modelId}`);
+            }
+            return new AgyAcpLanguageModel(agyModelId, modelDeps, model);
+          },
+        };
       }),
     );
 

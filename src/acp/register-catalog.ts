@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { AGY_ACP_PROVIDER_ID } from "./constants";
+import { catalogModels, type CatalogModel } from "./model-variants";
 import type { AcpModelInfo } from "./process";
 import type { OpenCodeV2Registration } from "./types";
 
@@ -123,12 +124,8 @@ export function applyProviderRecord(p: any, pkg: string): void {
   };
 }
 
-/**
- * Mutates an OpenCode model record. No variants: agy model ids already carry the
- * thinking level (`gemini-4-neon-low`), and selecting one sets agy's
- * `thought_level`. Cost is zero: agy bills the Google account, not OpenCode.
- */
-export function applyModelRecord(m: any, model: AcpModelInfo): void {
+/** Cost is zero: agy bills the Google account, not OpenCode. */
+export function applyModelRecord(m: any, model: CatalogModel): void {
   m.id = model.modelId;
   m.modelID = model.modelId;
   m.providerID = AGY_ACP_PROVIDER_ID;
@@ -138,6 +135,15 @@ export function applyModelRecord(m: any, model: AcpModelInfo): void {
   m.limit = { context: model.contextLimit ?? DEFAULT_CONTEXT_LIMIT, output: 65_536 };
   m.cost = [{ input: 0, output: 0, cache: { read: 0, write: 0 } }];
   m.variants = [];
+  if (model.thinking) {
+    const { preferred, levels } = model.thinking;
+    // OpenCode has one context limit per model, not per variant.
+    m.limit.context = Math.min(...levels.map((v) => v.model.contextLimit ?? DEFAULT_CONTEXT_LIMIT));
+    m.variants = levels.map(({ id, model }) => ({ id, settings: { agyModelId: model.modelId } }));
+    // defaultVariant is a picker hint. An unqualified request uses the model's settings.
+    m.experimental = { ...m.experimental, defaultVariant: preferred.id };
+    m.settings = { ...m.settings, agyModelId: preferred.model.modelId };
+  }
   m.status = "active";
   m.enabled = true;
 }
@@ -154,7 +160,7 @@ export async function registerCatalog(
 ): Promise<OpenCodeV2Registration[]> {
   const applyModels = (target: any): boolean => {
     if (typeof target?.update !== "function") return false;
-    for (const info of models()) {
+    for (const info of catalogModels(models()).values()) {
       target.update(AGY_ACP_PROVIDER_ID, info.modelId, (m: any) => applyModelRecord(m, info));
     }
     return true;

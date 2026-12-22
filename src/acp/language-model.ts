@@ -19,6 +19,7 @@ import {
 import { AgyAcpError, toAgyError } from "./errors";
 import { LiveSession, type AgyAcpDeps, type AgyAuth, type LiveTurn } from "./live-session";
 import type { BridgeToolDef, ToolOutcome } from "./mcp-bridge";
+import { previousModelSystems, type CatalogModel } from "./model-variants";
 import type { AcpContentBlock, PromptResult } from "./process";
 import { JsonRpcError } from "./rpc";
 import { lockSession, waitBounded } from "./session-lock";
@@ -201,6 +202,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
   constructor(
     readonly modelId: string,
     private readonly deps: AgyAcpDeps,
+    private readonly catalogModel?: CatalogModel,
   ) {}
 
   async doStream(o: LanguageModelV3CallOptions): Promise<{ stream: ReadableStream<Part> }> {
@@ -331,31 +333,39 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     }
   }
 
+  // A model rename alone must not invalidate an existing conversation. Only
+  // reuse an old prefix if the entire fingerprint (including auth and tools)
+  // matches. The normal history checks still decide whether to resume or fork.
+  private previousPrefix(ctx: CallContext, auth: AgyAuth, cwd: string, fingerprint: string) {
+    if (!this.catalogModel) return;
+    for (const system of previousModelSystems(ctx.system, this.catalogModel)) {
+      if (fingerprintOf(system, ctx.tools, auth, cwd) === fingerprint) return { system, fingerprint };
+    }
+  }
+
   private async runLocked(o: LanguageModelV3CallOptions, ctx: CallContext, key: string, out: Out) {
     const { deps } = this;
     const auth = await deps.auth();
     const cwd = await this.resolveSessionCwd(key);
-    const fingerprint = fingerprintOf(ctx.system, ctx.tools, auth, cwd);
+    const current = { system: ctx.system, fingerprint: fingerprintOf(ctx.system, ctx.tools, auth, cwd) };
     for (;;) {
       if (deps.pool.get(key)?.dead) await deps.pool.release(key);
       let created = false;
       const record = await deps.store.get(key);
+      const parent =
+        !record && ctx.forkSourceKey && !deps.pool.get(ctx.forkSourceKey)?.turn
+          ? await deps.store.get(ctx.forkSourceKey)
+          : undefined;
+      const saved = (record ?? parent)?.fingerprint;
+      const prefix = saved && saved !== current.fingerprint ? this.previousPrefix(ctx, auth, cwd, saved) ?? current : current;
       // Resume the stored agy session when config and history prefix match (including after an
       // interrupted or mid-tool-call turn so prompt cache survives process restarts).
-      const resumeId = canResumeSession(record, o.prompt, fingerprint) ? record!.agySessionId : undefined;
+      const resumeId = canResumeSession(record, o.prompt, prefix.fingerprint) ? record!.agySessionId : undefined;
       // On the first turn of an OpenCode forked session, fork the parent's clean agy session
       // only when its stored messages are an exact prefix of this prompt (tip fork).
-      let forkParent: SessionRecord | undefined;
-      if (!record && ctx.forkSourceKey && !deps.pool.get(ctx.forkSourceKey)?.turn) {
-        const candidate = await deps.store.get(ctx.forkSourceKey);
-        if (
-          candidate &&
-          candidate.fingerprint === fingerprint &&
-          decideForkDelta(candidate, o.prompt) !== undefined
-        ) {
-          forkParent = candidate;
-        }
-      }
+      const forkParent =
+        parent?.fingerprint === prefix.fingerprint && decideForkDelta(parent, o.prompt) !== undefined ? parent : undefined;
+      const { system, fingerprint } = resumeId || forkParent ? prefix : current;
       const acquired = await waitBounded(
         deps.pool.acquire(key, fingerprint, async () => {
           created = true;
@@ -363,7 +373,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
             key,
             fingerprint,
             tools: ctx.tools,
-            session: this.sessionParams(ctx, ctx.tools, cwd),
+            session: this.sessionParams({ ...ctx, system }, ctx.tools, cwd),
             auth,
             ...(resumeId ? { resumeId } : forkParent ? { forkFromId: forkParent.agySessionId } : {}),
           });

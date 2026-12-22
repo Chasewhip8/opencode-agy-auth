@@ -225,6 +225,194 @@ async function languageModel(rec: Recorder, id = "gemini-3.8-flash-high"): Promi
   return ev.sdk.languageModel(id);
 }
 
+// OpenCode overlays the selected variant on the catalog model before invoking the SDK hook.
+async function selectModel(rec: Recorder, id: string, level?: string): Promise<AgyAcpLanguageModel> {
+  const entry = rec.models.get(`${AGY_ACP_PROVIDER_ID}/${id}`);
+  expect(entry, id).toBeDefined();
+  const variant = entry.variants.find((v: any) => v.id === level);
+  if (level) expect(variant, level).toBeDefined();
+  const model = { ...entry, settings: { ...entry.settings, ...variant?.settings } };
+  const { sdk } = await rec.sdk({ model, options: {} });
+  return sdk.languageModel(model.modelID);
+}
+
+describe("Antigravity thinking variants", () => {
+  const neon = "gemini-4-neon";
+  const levels = ["High", "XHigh", "Medium", "Low"].map((label) => ({
+    modelId: `${neon}-${label.toLowerCase()}`,
+    name: `Gemini Neon (${label})`,
+  }));
+
+  it("offers one model per family with only its discovered levels and defaults to high", async () => {
+    const { ctx, rec } = fakeCtx({ hooks: true, providerModels: true });
+    const models = [
+      ...levels,
+      { modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
+      { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+      { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+      { modelId: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+    ];
+    const reg = await register(ctx, { listModels: async () => ({ models, recognized: true }) });
+    await reg.modelsReady;
+    await rec.apply();
+
+    expect([...rec.models.values()].map((m) => [m.id, m.name, m.variants.map((v: any) => v.id)])).toEqual([
+      [neon, "Gemini Neon", ["low", "medium", "high", "xhigh"]],
+      ["claude-opus-5-5", "Claude Opus 5.5", ["low", "high"]],
+      ["gemini-pro-orchestrator-neon", "Orchestrator (Neon)", []],
+      ["gemini-pro-orchestrator", "Orchestrator (Carbon)", []],
+    ]);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/${neon}`).experimental.defaultVariant).toBe("high");
+    expect((await selectModel(rec, neon)).modelId).toBe(`${neon}-high`);
+    for (const level of ["low", "medium", "high", "xhigh"]) {
+      expect((await selectModel(rec, neon, level)).modelId).toBe(`${neon}-${level}`);
+    }
+    expect((await selectModel(rec, "claude-opus-5-5", "low")).modelId).toBe("claude-opus-5-5-low");
+    expect((await selectModel(rec, "gemini-pro-orchestrator-neon")).modelId).toBe("gemini-pro-orchestrator-neon");
+  });
+
+  it("keeps the family stable across refreshes and learns limits by concrete ACP ID", async () => {
+    const { ctx, rec } = fakeCtx();
+    const reg = await register(ctx, { listModels: async () => ({ models: levels, recognized: true }) });
+    await reg.modelsReady;
+    await rec.apply();
+    const entry = () => rec.models.get(`${AGY_ACP_PROVIDER_ID}/${neon}`);
+    reg.deps.onContextLimit!(`${neon}-low`, 400_000);
+    await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(2));
+    await rec.apply();
+    expect(entry().limit.context).toBe(400_000);
+
+    reg.deps.onModels!([{ modelId: `${neon}-medium` }]);
+    await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(3));
+    await rec.apply();
+    expect(entry().variants.map((v: any) => v.id)).toEqual(["medium"]);
+    expect(entry().experimental.defaultVariant).toBe("medium");
+    expect(entry().limit.context).toBe(1_048_576);
+    expect((await selectModel(rec, neon)).modelId).toBe(`${neon}-medium`);
+  });
+
+  it("rejects a retired level rather than routing a stale selection to the new default", async () => {
+    const { ctx, rec } = fakeCtx();
+    const reg = await register(ctx, { listModels: async () => ({ models: levels, recognized: true }) });
+    await reg.modelsReady;
+    await rec.apply();
+    reg.deps.onModels!(levels.filter((level) => level.modelId !== `${neon}-xhigh`));
+    await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(2));
+    await expect(selectModel(rec, neon, "xhigh")).rejects.toThrow(/not available/);
+  });
+
+  it("does not shadow a real unsuffixed model or interpret arbitrary suffixes as levels", async () => {
+    const { ctx, rec } = fakeCtx();
+    const ids = [neon, `${neon}-high`, `${neon}-low`, "gemini-4-carbon-preview", "other-high"];
+    const models = ids.map((modelId) => ({ modelId }));
+    const reg = await register(ctx, { listModels: async () => ({ models, recognized: true }) });
+    await reg.modelsReady;
+    await rec.apply();
+    expect([...rec.models.values()].map((m) => [m.id, m.variants])).toEqual(ids.map((id) => [id, []]));
+    for (const id of ids) expect((await selectModel(rec, id)).modelId).toBe(id);
+  });
+
+  it("reuses the warm ACP conversation and sends only new text when switching levels", async () => {
+    const cached = { ...PROMPT_OK, reply: { ...END, usage: { inputTokens: 50, cachedReadTokens: 4096, outputTokens: 1 } } };
+    const agy = launcher([
+      INIT,
+      { expect: "authenticate", reply: {} },
+      {
+        expect: "session/new",
+        reply: { sessionId: "s1", models: { availableModels: levels, currentModelId: `${neon}-high` } },
+      },
+      PROMPT_OK,
+      cached,
+      { expect: "session/set_model", reply: {} },
+      cached,
+      { expect: "session/set_model", reply: {} },
+      cached,
+    ]);
+    const { ctx, rec } = fakeCtx({ hooks: true, providerModels: true });
+    const reg = await register(ctx, {
+      probe: async () => ready(agy.path),
+      env: agy.env,
+      listModels: async () => ({ models: levels, recognized: true }),
+    });
+    await reg.modelsReady;
+    await rec.apply();
+
+    const prompt: LanguageModelV3CallOptions["prompt"] = [{ role: "system", content: "Stable instructions" }];
+    const messages = ["first", "same", "higher", "back"];
+    for (const [i, level] of [undefined, "high", "xhigh", "high"].entries()) {
+      const model = await selectModel(rec, neon, level);
+      prompt.push({ role: "user", content: [{ type: "text", text: messages[i]! }] });
+      const result = await model.doGenerate({ ...turn(), prompt: [...prompt] });
+      if (i > 0) expect(result.usage.inputTokens.cacheRead).toBe(4096);
+      prompt.push({ role: "assistant", content: [{ type: "text", text: "ok" }] });
+    }
+
+    const log = agy.entries();
+    const calls = (method: string) =>
+      log.filter((e) => e.kind === "recv" && e.message.method === method).map((e) => e.message.params);
+    expect(log.filter((e) => e.kind === "start")).toHaveLength(1);
+    expect(calls("session/new")).toHaveLength(1);
+    expect(calls("session/set_model")).toEqual([
+      { sessionId: "s1", modelId: `${neon}-xhigh` },
+      { sessionId: "s1", modelId: `${neon}-high` },
+    ]);
+    expect(calls("session/prompt").map((p) => [p.sessionId, p.prompt])).toEqual(
+      messages.map((text) => ["s1", [{ type: "text", text }]]),
+    );
+  });
+
+  it.each([
+    ["same instructions", "hi", "session/resume"],
+    ["edited instructions", "hi", "session/new"],
+    ["same instructions", "edited history", "session/new"],
+  ])("handles a pre-variant chat with %s and first message '%s' via %s", async (instructions, first, method) => {
+    const models = { availableModels: levels, currentModelId: `${neon}-low` };
+    const opening = (expect: string) => ({ expect, reply: { sessionId: "s1", models } });
+    const auth = { expect: "authenticate", reply: {} };
+    const agy = launcher([INIT, auth, opening("session/new"), PROMPT_OK]);
+    const { ctx, rec } = fakeCtx();
+    const reg = await register(ctx, {
+      probe: async () => ready(agy.path),
+      env: agy.env,
+      controlTimeoutMs: 1_000,
+      listModels: async () => ({ models: levels, recognized: true }),
+    });
+    await reg.modelsReady;
+    await rec.apply();
+
+    const oldSystem =
+      "same instructions\n\n# Your Model\n- Name: Gemini Neon (Low)\n- Provider ID: google-agy-acp\n- Model ID: gemini-4-neon-low";
+    const old = new AgyAcpLanguageModel(`${neon}-low`, reg.deps);
+    await old.doGenerate({ ...turn(), prompt: [{ role: "system", content: oldSystem }, ...turn().prompt] });
+    await reg.deps.pool.release("ses-1");
+
+    launcher([INIT, auth, opening(method), { expect: "session/set_model", reply: {} }, PROMPT_OK]);
+    const current = await selectModel(rec, neon, "high");
+    const system = `${instructions}\n\n# Your Model\n- Name: Gemini Neon\n- Provider ID: google-agy-acp\n- Model ID: gemini-4-neon`;
+    await current.doGenerate({
+      ...turn(),
+      prompt: [
+        { role: "system", content: system },
+        { role: "user", content: [{ type: "text", text: first }] },
+        { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        { role: "user", content: [{ type: "text", text: "next" }] },
+      ],
+    });
+    const requests = agy.entries().filter((e) => e.kind === "recv").map((e) => e.message);
+    const second = requests.filter((r) => r.method === "session/new" || r.method === "session/resume")[1];
+    expect(second.method).toBe(method);
+    const resumed = method === "session/resume";
+    expect(second.params._meta.antigravity.systemPrompt.append).toBe(resumed ? oldSystem : system);
+    const prompt = requests.filter((r) => r.method === "session/prompt").at(-1).params.prompt;
+    if (resumed) {
+      expect(second.params.sessionId).toBe("s1");
+      expect(prompt).toEqual([{ type: "text", text: "next" }]);
+    } else {
+      expect(prompt[0].text).toContain("<conversation-checkpoint>");
+    }
+  });
+});
+
 describe("registerAgyAcpProvider: catalog", () => {
   const MODELS = [
     { modelId: "m-high", name: "Model High" },
@@ -679,14 +867,14 @@ describe("registerAgyAcpProvider: catalog", () => {
     };
 
     await rec.apply(applyPreClaudeCaps);
-    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/claude-opus-5-5-high`).limit.context).toBe(432_000);
-    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-4-neon-high`).limit.context).toBe(1_048_576);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/claude-opus-5-5`).limit.context).toBe(432_000);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/gemini-4-neon`).limit.context).toBe(1_048_576);
 
     // Even after agy reports usage_update.size = 1_000_000, pre-plugin caps still apply and survive model.transform.
     reg.deps.onContextLimit!("claude-opus-5-5-high", 1_000_000);
     await vi.waitFor(() => expect(rec.reload).toHaveBeenCalledTimes(4));
     await rec.apply(applyPreClaudeCaps);
-    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/claude-opus-5-5-high`).limit.context).toBe(432_000);
+    expect(rec.models.get(`${AGY_ACP_PROVIDER_ID}/claude-opus-5-5`).limit.context).toBe(432_000);
   });
 
   it("advertises capabilities.temperature = false, syncs per-model context limit on onContextLimit, and ignores updates after dispose", async () => {
