@@ -1,11 +1,12 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
 import { Ajv, type ValidateFunction } from "ajv";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, isInitializeRequest, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { STILL_RUNNING_TEXT, TOOL_REMOVED_TEXT } from "./constants";
+import { Deferred, Effect, Predicate, type Scope, ScopedRef } from "effect";
+import { CANCELLED_TEXT, STILL_RUNNING_TEXT, TOOL_REMOVED_TEXT } from "./constants";
+import { stripToolSummary } from "./stream-map";
 import { toolSignature } from "./tool-signature";
 
 export type JSONSchema7 = Record<string, unknown>;
@@ -27,23 +28,12 @@ export type ToolImage = { data: string; mimeType: string };
 /** An OpenCode tool result as agy sees it: text plus optional base64 images. */
 export type ToolOutcome = { text: string; isError: boolean; images?: ToolImage[] };
 
-const TOOL_SUMMARY_KEY = "toolSummary";
-
-function stripToolSummary(input: unknown): unknown {
-  if (input && typeof input === "object" && !Array.isArray(input) && TOOL_SUMMARY_KEY in input) {
-    const { [TOOL_SUMMARY_KEY]: _omit, ...rest } = input as Record<string, unknown>;
-    return rest;
-  }
-  return input;
-}
-
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  if (value && typeof value === "object") {
-    const obj = value as Record<string, unknown>;
-    return `{${Object.keys(obj)
+  if (Predicate.isObject(value)) {
+    return `{${Object.keys(value)
       .sort()
-      .map((k) => `${JSON.stringify(k)}:${canonical(obj[k])}`)
+      .map((k) => `${JSON.stringify(k)}:${canonical(value[k])}`)
       .join(",")}}`;
   }
   return JSON.stringify(value) ?? "null";
@@ -56,8 +46,7 @@ interface Entry {
   claimed: boolean;
   timedOut: boolean;
   early?: ToolOutcome;
-  settle?: (outcome: ToolOutcome) => void;
-  timer?: ReturnType<typeof setTimeout>;
+  result?: Deferred.Deferred<ToolOutcome>;
 }
 
 export class PendingTools {
@@ -113,18 +102,17 @@ export class PendingTools {
       this.entries.delete(entry.callId);
       return Promise.resolve(entry.early);
     }
-    return new Promise<ToolOutcome>((resolve) => {
-      entry.settle = resolve;
-      const ms = this.opts.softTimeoutMs;
-      if (ms !== null) {
-        entry.timer = setTimeout(() => {
-          entry.timer = undefined;
-          entry.timedOut = true;
-          entry.settle = undefined;
-          resolve({ text: STILL_RUNNING_TEXT, isError: false });
-        }, ms);
-      }
-    });
+    entry.result = Deferred.makeUnsafe<ToolOutcome>();
+    const wait = Deferred.await(entry.result);
+    const ms = this.opts.softTimeoutMs;
+    if (ms === null) return Effect.runPromise(wait);
+    return Effect.runPromise(wait.pipe(Effect.timeoutOrElse({
+      duration: ms,
+      orElse: () => {
+        entry.timedOut = true;
+        return Effect.succeed({ text: STILL_RUNNING_TEXT, isError: false });
+      },
+    })));
   }
 
   /**
@@ -177,10 +165,9 @@ export class PendingTools {
       this.late.push({ callId, outcome });
       return true;
     }
-    if (entry.settle) {
-      if (entry.timer) clearTimeout(entry.timer);
+    if (entry.result) {
       this.entries.delete(callId);
-      entry.settle(outcome);
+      Deferred.doneUnsafe(entry.result, Effect.succeed(outcome));
       return true;
     }
     entry.early = outcome;
@@ -188,12 +175,10 @@ export class PendingTools {
   }
 
   rejectAll(text: string): void {
-    const entries = [...this.entries.values()];
-    this.entries.clear();
-    for (const entry of entries) {
-      if (entry.timer) clearTimeout(entry.timer);
-      entry.settle?.({ text, isError: true });
+    for (const entry of this.entries.values()) {
+      if (entry.result) Deferred.doneUnsafe(entry.result, Effect.succeed({ text, isError: true }));
     }
+    this.entries.clear();
   }
 
   takeLateResults(): Array<{ callId: string; outcome: ToolOutcome }> {
@@ -219,41 +204,43 @@ function errorResult(text: string) {
   return { content: [{ type: "text" as const, text }], isError: true };
 }
 
+interface BridgeOptions {
+  tools: BridgeToolDef[];
+  pending: PendingTools;
+  log?: (msg: string) => void;
+}
+
+function closeHttp(http: HttpServer) {
+  return Effect.callback<void>((resume) => {
+    http.close(() => resume(Effect.void));
+    http.closeAllConnections();
+  });
+}
+
+function listen(http: HttpServer) {
+  return Effect.callback<string, Error>((resume) => {
+    const onError = (error: Error) => resume(Effect.fail(error));
+    http.once("error", onError);
+    http.listen(0, "127.0.0.1", () => {
+      http.off("error", onError);
+      const address = http.address();
+      if (!address || typeof address === "string") return resume(Effect.fail(new Error("No MCP listener address")));
+      resume(Effect.succeed(`http://127.0.0.1:${address.port}/mcp`));
+    });
+  });
+}
+
 export class McpBridge {
-  private clientSeen = false;
-  private waiters: Array<(connected: boolean) => void> = [];
+  private readonly client = Deferred.makeUnsafe<boolean>();
   private closed = false;
   private activeTools: ReadonlySet<string>;
-  private current: { mcp: Server; transport: StreamableHTTPServerTransport };
-  private http!: HttpServer;
+  private readonly acquireTransport: Effect.Effect<StreamableHTTPServerTransport, Error, Scope.Scope>;
+  readonly token = randomBytes(32).toString("hex");
   url = "";
 
-  private constructor(
-    readonly token: string,
-    activeTools: ReadonlySet<string>,
-    private readonly makePair: (
-      onList: () => void,
-      isActive: (name: string) => boolean,
-    ) => { mcp: Server; transport: StreamableHTTPServerTransport },
-    private readonly log: ((msg: string) => void) | undefined,
-  ) {
-    this.activeTools = activeTools;
-    this.current = makePair(
-      () => this.markClient(),
-      (name) => this.activeTools.has(name),
-    );
-  }
-
-  setActiveTools(names: ReadonlySet<string>): void {
-    this.activeTools = new Set(names);
-  }
-
-  static async start(opts: {
-    tools: BridgeToolDef[];
-    pending: PendingTools;
-    log?: (msg: string) => void;
-  }): Promise<McpBridge> {
+  private constructor(private readonly opts: BridgeOptions) {
     const { tools, pending, log } = opts;
+    this.activeTools = new Set(tools.map((tool) => tool.name));
     const ajv = new Ajv({ strict: false, allErrors: true });
     const validators = new Map<string, ValidateFunction>();
     for (const tool of tools) {
@@ -269,14 +256,14 @@ export class McpBridge {
       }
     }
 
-    const makePair = (onList: () => void, isActive: (name: string) => boolean) => {
+    const makePair = () => {
       const mcp = new Server({ name: "opencode-bridge", version: "1.0.0" }, { capabilities: { tools: {} } });
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => randomBytes(16).toString("hex"),
         enableJsonResponse: true,
       });
       mcp.setRequestHandler(ListToolsRequestSchema, async () => {
-        onList();
+        Deferred.doneUnsafe(this.client, Effect.succeed(true));
         return {
           tools: tools.map((t) => ({
             name: t.name,
@@ -287,15 +274,16 @@ export class McpBridge {
       });
       mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
         const name = request.params.name;
-        if (!tools.some((t) => t.name === name)) {
+        const tool = tools.find((t) => t.name === name);
+        if (!tool) {
           const hint =
-            tools.some((t) => t.name === "execute") && isActive("execute")
+            tools.some((t) => t.name === "execute") && this.activeTools.has("execute")
               ? '. If this is a Code Mode tool, call "execute" and use search(...) to look up its JS path under tools.*.'
               : "";
           return errorResult(`Unknown OpenCode tool: ${name}${hint}`);
         }
         const input = stripToolSummary(request.params.arguments ?? {});
-        if (!isActive(name)) {
+        if (!this.activeTools.has(name)) {
           pending.abandon(name, input);
           return errorResult(TOOL_REMOVED_TEXT);
         }
@@ -304,7 +292,7 @@ export class McpBridge {
           const detail = ajv.errorsText(validate.errors);
           log?.(`invalid input for ${name}: ${detail}`);
           pending.abandon(name, input);
-          const sig = toolSignature(tools.find((t) => t.name === name)!);
+          const sig = toolSignature(tool);
           const hint = sig === name ? "" : `. Expected arguments: ${sig}`;
           return errorResult(`Invalid input for OpenCode tool ${name}: ${detail}${hint}`);
         }
@@ -320,19 +308,36 @@ export class McpBridge {
       return { mcp, transport };
     };
 
-    const token = randomBytes(32).toString("hex");
-    const bridge = new McpBridge(token, new Set(tools.map((t) => t.name)), makePair, log);
-    await bridge.current.mcp.connect(bridge.current.transport);
-    bridge.http = createServer((req, res) => {
-      void bridge.handle(req, res);
-    });
-    await new Promise<void>((resolve, reject) => {
-      bridge.http.once("error", reject);
-      bridge.http.listen(0, "127.0.0.1", () => resolve());
-    });
-    bridge.url = `http://127.0.0.1:${(bridge.http.address() as AddressInfo).port}/mcp`;
-    return bridge;
+    this.acquireTransport = Effect.acquireRelease(
+      Effect.sync(makePair),
+      ({ mcp }) => Effect.ignore(Effect.tryPromise(() => mcp.close())),
+    ).pipe(Effect.flatMap(({ mcp, transport }) =>
+      Effect.tryPromise({
+        try: () => mcp.connect(transport),
+        catch: (error) => error instanceof Error ? error : new Error(String(error)),
+      }).pipe(Effect.as(transport)),
+    ));
   }
+
+  setActiveTools(names: ReadonlySet<string>): void {
+    this.activeTools = new Set(names);
+  }
+
+  static readonly acquire = Effect.fn("McpBridge.acquire")(function* (opts: BridgeOptions) {
+    const bridge = new McpBridge(opts);
+    const current = yield* ScopedRef.fromAcquire(bridge.acquireTransport);
+    const http = yield* Effect.acquireRelease(
+      Effect.sync(() => createServer((req, res) => { void bridge.handle(req, res, current); })),
+      closeHttp,
+    );
+    yield* Effect.addFinalizer(() => Effect.sync(() => {
+      bridge.closed = true;
+      Deferred.doneUnsafe(bridge.client, Effect.succeed(false));
+      opts.pending.rejectAll(CANCELLED_TEXT);
+    }));
+    bridge.url = yield* Effect.uninterruptible(listen(http));
+    return bridge;
+  });
 
   private async readBody(req: IncomingMessage): Promise<string> {
     const chunks: Buffer[] = [];
@@ -340,7 +345,11 @@ export class McpBridge {
     return Buffer.concat(chunks).toString("utf8");
   }
 
-  private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async handle(
+    req: IncomingMessage,
+    res: ServerResponse,
+    current: ScopedRef.ScopedRef<StreamableHTTPServerTransport>,
+  ): Promise<void> {
     if (!tokenMatches(req.headers.authorization, this.token)) {
       res.writeHead(401, { "Content-Type": "text/plain" }).end("Unauthorized");
       return;
@@ -355,57 +364,25 @@ export class McpBridge {
           return;
         }
         const messages = Array.isArray(parsed) ? parsed : [parsed];
-        if (messages.some((m) => isInitializeRequest(m)) && this.current.transport.sessionId !== undefined) {
-          const old = this.current;
-          this.current = this.makePair(
-            () => this.markClient(),
-            (name) => this.activeTools.has(name),
-          );
-          await this.current.mcp.connect(this.current.transport);
-          this.log?.("MCP client re-initialized; replaced transport");
-          void old.mcp.close().catch(() => {});
+        if (this.closed) return;
+        if (messages.some((m) => isInitializeRequest(m)) && ScopedRef.getUnsafe(current).sessionId !== undefined) {
+          await Effect.runPromise(ScopedRef.set(current, this.acquireTransport));
+          this.opts.log?.("MCP client re-initialized; replaced transport");
         }
       }
-      await this.current.transport.handleRequest(req, res, parsed);
+      await ScopedRef.getUnsafe(current).handleRequest(req, res, parsed);
     } catch (error) {
-      this.log?.(`bridge request failed: ${error instanceof Error ? error.message : String(error)}`);
+      this.opts.log?.(`bridge request failed: ${error instanceof Error ? error.message : String(error)}`);
       if (!res.headersSent) res.writeHead(500).end();
     }
   }
 
-  private markClient(): void {
-    this.clientSeen = true;
-    const waiters = this.waiters;
-    this.waiters = [];
-    for (const wake of waiters) wake(true);
-  }
+  readonly awaitClient = Effect.fnUntraced(function* (this: McpBridge, timeoutMs: number) {
+    if (this.closed) return false;
+    if (yield* Deferred.isDone(this.client)) return true;
+    return yield* Deferred.await(this.client).pipe(
+      Effect.timeoutOrElse({ duration: timeoutMs, orElse: () => Effect.succeed(false) }),
+    );
+  });
 
-  waitForClient(timeoutMs: number): Promise<boolean> {
-    if (this.closed) return Promise.resolve(false);
-    if (this.clientSeen) return Promise.resolve(true);
-    return new Promise<boolean>((resolve) => {
-      const wake = (connected: boolean) => {
-        clearTimeout(timer);
-        resolve(connected);
-      };
-      const timer = setTimeout(() => {
-        this.waiters = this.waiters.filter((w) => w !== wake);
-        resolve(false);
-      }, timeoutMs);
-      this.waiters.push(wake);
-    });
-  }
-
-  async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    const waiters = this.waiters;
-    this.waiters = [];
-    for (const wake of waiters) wake(false);
-    await this.current.mcp.close().catch(() => {});
-    await new Promise<void>((resolve) => {
-      this.http.close(() => resolve());
-      this.http.closeAllConnections();
-    });
-  }
 }

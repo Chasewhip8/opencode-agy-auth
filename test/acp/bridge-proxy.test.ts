@@ -2,13 +2,14 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { spawn } from "node:child_process";
-import { McpBridge, PendingTools } from "../../src/acp/mcp-bridge";
+import { PendingTools } from "../../src/acp/mcp-bridge";
+import { startBridge } from "../fixtures/mcp-bridge";
 
-const proxy = path.resolve(__dirname, "../../agy-plugin/bridge-proxy.mjs");
+const proxy = path.resolve(__dirname, "../../agy-plugin/bridge-proxy.mts");
 let cleanup: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
@@ -26,12 +27,12 @@ function env(extra: Record<string, string>): Record<string, string> {
 
 describe("bridge-proxy", () => {
   it("proxy_round_trip", async () => {
-    const pending = new PendingTools({ softTimeoutMs: null });
-    const bridge = await McpBridge.start({
+    const claimed = Promise.withResolvers<string>();
+    const pending = new PendingTools({ softTimeoutMs: null, onClaim: claimed.resolve });
+    const { bridge } = await startBridge({
       tools: [{ name: "read", inputSchema: { type: "object", properties: { path: { type: "string" } } } }],
       pending,
     });
-    cleanup.push(() => bridge.close());
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [proxy],
@@ -45,15 +46,14 @@ describe("bridge-proxy", () => {
     expect(listed.tools.map((t) => t.name)).toEqual(["read"]);
     pending.expect({ callId: "t1", toolName: "read", input: { path: "a" } });
     const call = client.callTool({ name: "read", arguments: { path: "a" } });
-    setTimeout(() => pending.resolve("t1", { text: "ok", isError: false }), 30);
-    const r: any = await call;
-    expect(r.content[0].text).toBe("ok");
+    expect(await claimed.promise).toBe("t1");
+    pending.resolve("t1", { text: "ok", isError: false });
+    expect(await call).toMatchObject({ content: [{ type: "text", text: "ok" }] });
   });
 
   it("proxy stdout contains only JSON-RPC lines", async () => {
     const pending = new PendingTools({ softTimeoutMs: null });
-    const bridge = await McpBridge.start({ tools: [{ name: "ping", inputSchema: { type: "object" } }], pending });
-    cleanup.push(() => bridge.close());
+    const { bridge } = await startBridge({ tools: [{ name: "ping", inputSchema: { type: "object" } }], pending });
     const child = spawn(process.execPath, [proxy], {
       env: env({ AGY_ACP_BRIDGE_URL: bridge.url, AGY_ACP_BRIDGE_TOKEN: bridge.token }),
       stdio: ["pipe", "pipe", "pipe"],
@@ -68,23 +68,22 @@ describe("bridge-proxy", () => {
       method: "initialize",
       params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "x", version: "1" } },
     });
-    await new Promise((r) => setTimeout(r, 300));
     send({ jsonrpc: "2.0", method: "notifications/initialized" });
     send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-    await new Promise((r) => setTimeout(r, 300));
+    await vi.waitFor(() => expect(out.split("\n").filter(Boolean)).toHaveLength(2), { timeout: 2000 });
     const lines = out.split("\n").filter(Boolean);
     expect(lines.length).toBe(2);
     for (const l of lines) expect(JSON.parse(l).jsonrpc).toBe("2.0");
     send("not an object json");
     child.stdin.write("garbage{\n\n");
-    await new Promise((r) => setTimeout(r, 100));
+    send({ jsonrpc: "2.0", id: 3, method: "tools/list" });
+    await vi.waitFor(() => expect(out.split("\n").filter(Boolean)).toHaveLength(3), { timeout: 2000 });
     expect(child.exitCode).toBeNull();
   });
 
   it("proxy answers a pre-initialize server/discover with the request id", async () => {
     const pending = new PendingTools({ softTimeoutMs: null });
-    const bridge = await McpBridge.start({ tools: [{ name: "ping", inputSchema: { type: "object" } }], pending });
-    cleanup.push(() => bridge.close());
+    const { bridge } = await startBridge({ tools: [{ name: "ping", inputSchema: { type: "object" } }], pending });
     const child = spawn(process.execPath, [proxy], {
       env: env({ AGY_ACP_BRIDGE_URL: bridge.url, AGY_ACP_BRIDGE_TOKEN: bridge.token }),
       stdio: ["pipe", "pipe", "pipe"],
@@ -93,8 +92,8 @@ describe("bridge-proxy", () => {
     let out = "";
     child.stdout.on("data", (d) => (out += d));
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover", params: {} }) + "\n");
-    await new Promise((r) => setTimeout(r, 300));
-    const reply = JSON.parse(out.split("\n").filter(Boolean)[0]);
+    await vi.waitFor(() => expect(out).toContain("\n"), { timeout: 2000 });
+    const reply = JSON.parse(out.trim());
     expect(reply.id).toBe(1);
     expect(reply.error).toBeDefined();
     expect(child.exitCode).toBeNull();
@@ -102,9 +101,9 @@ describe("bridge-proxy", () => {
 
   it("proxy_fails_without_bridge", async () => {
     const pending = new PendingTools({ softTimeoutMs: null });
-    const bridge = await McpBridge.start({ tools: [], pending });
+    const { bridge, close } = await startBridge({ tools: [], pending });
     const { url, token } = bridge;
-    await bridge.close();
+    await close();
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [proxy],
@@ -164,18 +163,17 @@ describe("bridge-proxy", () => {
 
   it("serializes initialize handshake for pipelined burst without sleep", async () => {
     const pending = new PendingTools({ softTimeoutMs: null });
-    const bridge = await McpBridge.start({
+    const { bridge } = await startBridge({
       tools: [{ name: "ping", inputSchema: { type: "object" } }],
       pending,
     });
-    cleanup.push(() => bridge.close());
     const child = spawn(process.execPath, [proxy], {
       env: env({ AGY_ACP_BRIDGE_URL: bridge.url, AGY_ACP_BRIDGE_TOKEN: bridge.token }),
       stdio: ["pipe", "pipe", "pipe"],
     });
     cleanup.push(async () => void child.kill());
 
-    const replies: Array<{ id?: number; result?: any; error?: any }> = [];
+    const replies: Array<{ id?: number; result?: { tools?: { name: string }[] }; error?: unknown }> = [];
     let buf = "";
     const twoReplies = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`timed out waiting for 2 replies, got ${replies.length}`)), 2000);
@@ -232,13 +230,9 @@ describe("bridge-proxy", () => {
         if (claimed.length === 2) resolveBoth();
       },
     });
-    const bridge = await McpBridge.start({
+    const { bridge } = await startBridge({
       tools: [{ name: "read", inputSchema: { type: "object", properties: { path: { type: "string" } } } }],
       pending,
-    });
-    cleanup.push(async () => {
-      pending.rejectAll("cleanup");
-      await bridge.close();
     });
     const transport = new StdioClientTransport({
       command: process.execPath,
@@ -273,10 +267,10 @@ describe("bridge-proxy", () => {
     pending.resolve("c2", { text: secondPayload, isError: false });
     pending.resolve("c1", { text: firstPayload, isError: false });
 
-    const [r1, r2]: any = await Promise.all([p1, p2]);
+    const [r1, r2] = await Promise.all([p1, p2]);
     expect(claimed.sort()).toEqual(["c1", "c2"]);
-    expect(r1.content[0].text).toBe(firstPayload);
-    expect(r2.content[0].text).toBe(secondPayload);
+    expect(r1).toMatchObject({ content: [{ type: "text", text: firstPayload }] });
+    expect(r2).toMatchObject({ content: [{ type: "text", text: secondPayload }] });
   });
 
   it("aborts in-flight tools/call and exits 0 within 1s on stdin EOF", async () => {
@@ -286,13 +280,9 @@ describe("bridge-proxy", () => {
       softTimeoutMs: null,
       onClaim: () => markClaimed(),
     });
-    const bridge = await McpBridge.start({
+    const { bridge } = await startBridge({
       tools: [{ name: "slow", inputSchema: { type: "object" } }],
       pending,
-    });
-    cleanup.push(async () => {
-      pending.rejectAll("cleanup");
-      await bridge.close();
     });
 
     const child = spawn(process.execPath, [proxy], {
@@ -355,7 +345,7 @@ describe("bridge-proxy", () => {
   });
 
   it("omits stale Mcp-Session-Id header when sending a second initialize request", async () => {
-    const seen: Array<{ method?: string; sessionId?: string | string[] }> = [];
+    const seen: Array<{ method?: string; sessionId: string | string[] | undefined }> = [];
     let initCount = 0;
     const server = createServer(async (req, res) => {
       const chunks: Buffer[] = [];

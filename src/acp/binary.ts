@@ -1,13 +1,15 @@
 import { execFile } from "node:child_process";
 import { access, constants as fsConstants, stat } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
+import { Effect, Option, Predicate, Schema } from "effect";
 import { MIN_AGY_VERSION, MODELS_EXEC_TIMEOUT_MS } from "./constants";
 import type { AcpModelInfo } from "./process";
 
 export type ExecFn = (
   file: string,
   args: string[],
-  opts?: { env?: NodeJS.ProcessEnv; timeoutMs?: number },
+  opts?: { env?: NodeJS.ProcessEnv; timeoutMs?: number; signal?: AbortSignal },
 ) => Promise<{ stdout: string; stderr: string }>;
 
 export type AgyProbe =
@@ -27,16 +29,12 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-async function isExecutable(file: string, platform: NodeJS.Platform): Promise<boolean> {
-  try {
-    const info = await stat(file);
-    if (!info.isFile()) return false;
-    await access(file, platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
+const isExecutable = Effect.fnUntraced(function* (file: string, platform: NodeJS.Platform) {
+  const info = yield* Effect.tryPromise(() => stat(file));
+  if (!info.isFile()) return false;
+  yield* Effect.tryPromise(() => access(file, platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK));
+  return true;
+}, Effect.orElseSucceed(() => false));
 
 /**
  * Only directly spawnable Windows executable extensions. Node >= 18.20.2 / 20.12.2 / 22+
@@ -66,22 +64,22 @@ function windowsExtensions(env: NodeJS.ProcessEnv): string[] {
  * on PATH (with directly spawnable PATHEXT binaries and standard install
  * fallbacks on Windows). A non-executable override falls back to the PATH lookup.
  */
-export async function resolveAgyPath(
+export const resolveAgyPathEffect = Effect.fnUntraced(function* (
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
-): Promise<string | null> {
+): Effect.fn.Return<string | null> {
   const isWin = platform === "win32";
   const exts = isWin ? windowsExtensions(env) : [];
 
   const override = env.OPENCODE_AGY_PATH;
   if (override) {
-    if (await isExecutable(override, platform)) return override;
+    if (yield* isExecutable(override, platform)) return override;
     if (isWin) {
       const lowerOverride = override.toLowerCase();
       if (!exts.some((ext) => lowerOverride.endsWith(ext.toLowerCase()))) {
         for (const ext of exts) {
           const candidate = `${override}${ext}`;
-          if (await isExecutable(candidate, platform)) return candidate;
+          if (yield* isExecutable(candidate, platform)) return candidate;
         }
       }
     }
@@ -95,11 +93,11 @@ export async function resolveAgyPath(
     if (isWin) {
       for (const ext of exts) {
         const candidate = path.join(entry, `agy${ext}`);
-        if (await isExecutable(candidate, platform)) return candidate;
+        if (yield* isExecutable(candidate, platform)) return candidate;
       }
     } else {
       const candidate = path.join(entry, "agy");
-      if (await isExecutable(candidate, platform)) return candidate;
+      if (yield* isExecutable(candidate, platform)) return candidate;
     }
   }
 
@@ -108,57 +106,64 @@ export async function resolveAgyPath(
     if (env.LOCALAPPDATA) fallbacks.push(path.join(env.LOCALAPPDATA, "agy", "bin", "agy.exe"));
     if (env.USERPROFILE) fallbacks.push(path.join(env.USERPROFILE, ".local", "bin", "agy.exe"));
     for (const candidate of fallbacks) {
-      if (await isExecutable(candidate, platform)) return candidate;
+      if (yield* isExecutable(candidate, platform)) return candidate;
     }
   }
 
   return null;
-}
+});
 
+const runFile = promisify(execFile);
 export const defaultExec: ExecFn = (file, args, opts) =>
-  new Promise((resolve, reject) => {
-    execFile(
-      file,
-      args,
-      { env: opts?.env, timeout: opts?.timeoutMs ?? 10_000, windowsHide: true },
-      (error, stdout, stderr) => {
-        if (error) reject(error);
-        else resolve({ stdout: String(stdout), stderr: String(stderr) });
-      },
-    );
+  runFile(file, args, {
+    env: opts?.env,
+    timeout: opts?.timeoutMs ?? 10_000,
+    windowsHide: true,
+    signal: opts?.signal,
   });
 
-export async function probeAgy(
+export function execAgy(
+  exec: ExecFn,
+  file: string,
+  args: string[],
+  opts?: Parameters<ExecFn>[2],
+) {
+  return Effect.tryPromise({
+    try: (signal) => exec(file, args, { ...opts, signal }),
+    catch: (error) => error instanceof Error ? error : new Error(String(error)),
+  });
+}
+
+export const probeAgyEffect = Effect.fn("probeAgy")(function* (
   env: NodeJS.ProcessEnv = process.env,
   exec: ExecFn = defaultExec,
-): Promise<AgyProbe> {
-  const agyPath = await resolveAgyPath(env);
+): Effect.fn.Return<AgyProbe> {
+  const agyPath = yield* resolveAgyPathEffect(env);
   if (!agyPath) return { status: "missing" };
-  try {
-    const { stdout } = await exec(agyPath, ["--version"], { env });
-    const version = /(\d+\.\d+\.\d+)/.exec(stdout)?.[1];
-    if (!version) {
-      return {
-        status: "failed",
-        path: agyPath,
-        error: `Could not parse agy version from output: ${stdout.trim()}`,
-      };
-    }
-    return compareVersions(version, MIN_AGY_VERSION) < 0
-      ? { status: "too_old", path: agyPath, version }
-      : { status: "ready", path: agyPath, version };
-  } catch (error) {
+  const result = yield* Effect.result(execAgy(exec, agyPath, ["--version"], { env }));
+  if (result._tag === "Failure") return { status: "failed", path: agyPath, error: result.failure.message };
+  const { stdout } = result.success;
+  const version = /(\d+\.\d+\.\d+)/.exec(stdout)?.[1];
+  if (!version) {
     return {
       status: "failed",
       path: agyPath,
-      error: error instanceof Error ? error.message : String(error),
+      error: `Could not parse agy version from output: ${stdout.trim()}`,
     };
   }
-}
+  return compareVersions(version, MIN_AGY_VERSION) < 0
+    ? { status: "too_old", path: agyPath, version }
+    : { status: "ready", path: agyPath, version };
+});
+
+const decodeModels = Schema.decodeOption(Schema.fromJsonString(Schema.Struct({
+  event: Schema.Literal("command_result"),
+  command: Schema.Struct({ data: Schema.Struct({ models: Schema.Array(Schema.Unknown) }) }),
+})));
 
 function toModelInfo(raw: unknown): AcpModelInfo | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
-  const { id, label } = raw as { id?: unknown; label?: unknown };
+  if (!Predicate.isObject(raw)) return undefined;
+  const { id, label } = raw;
   if (typeof id !== "string" || !id) return undefined;
   return typeof label === "string" ? { modelId: id, name: label } : { modelId: id };
 }
@@ -170,19 +175,11 @@ function toModelInfo(raw: unknown): AcpModelInfo | undefined {
  */
 export function parseAgyModelsOutput(stdout: string): AcpModelInfo[] | undefined {
   for (const line of stdout.split("\n")) {
-    let event: unknown;
-    try {
-      event = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (!event || typeof event !== "object") continue;
-    const { event: kind, command } = event as { event?: unknown; command?: { data?: { models?: unknown } } };
-    const raw = command?.data?.models;
-    if (kind !== "command_result" || !Array.isArray(raw)) continue;
+    const event = decodeModels(line);
+    if (Option.isNone(event)) continue;
     const seen = new Set<string>();
     const models: AcpModelInfo[] = [];
-    for (const entry of raw) {
+    for (const entry of event.value.command.data.models) {
       const info = toModelInfo(entry);
       if (!info || seen.has(info.modelId)) continue;
       seen.add(info.modelId);
@@ -193,15 +190,15 @@ export function parseAgyModelsOutput(stdout: string): AcpModelInfo[] | undefined
   return undefined;
 }
 
-export async function listAgyModels(
+export const listAgyModelsEffect = Effect.fn("listAgyModels")(function* (
   agyPath: string,
   env: NodeJS.ProcessEnv,
   exec: ExecFn = defaultExec,
-): Promise<{ models: AcpModelInfo[]; recognized: boolean }> {
-  const { stdout } = await exec(agyPath, ["--output-format", "stream-json", "models"], {
+): Effect.fn.Return<{ models: AcpModelInfo[]; recognized: boolean }, Error> {
+  const { stdout } = yield* execAgy(exec, agyPath, ["--output-format", "stream-json", "models"], {
     env,
     timeoutMs: MODELS_EXEC_TIMEOUT_MS,
   });
   const models = parseAgyModelsOutput(stdout);
   return models ? { models, recognized: true } : { models: [], recognized: false };
-}
+});

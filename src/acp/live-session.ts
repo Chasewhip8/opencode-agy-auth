@@ -1,4 +1,5 @@
 import type { LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider";
+import { Effect, Exit, Fiber, Latch, Scope } from "effect";
 import {
   AGY_SIDE_SPAWN_ARGS,
   BRIDGE_CONNECT_TIMEOUT_MS,
@@ -11,6 +12,7 @@ import { McpBridge, PendingTools, type BridgeToolDef } from "./mcp-bridge";
 import { decidePermission } from "./permission";
 import {
   AgyAcpProcess,
+  SessionSelectionError,
   buildAgyEnv,
   type AcpContentBlock,
   type AcpModelInfo,
@@ -25,6 +27,7 @@ import {
   type PoolEntry,
   type PromptResult,
 } from "./process";
+import { JsonRpcError } from "./rpc";
 import type { SessionRecord, SessionStoreLike } from "./session-sync";
 import { StreamMapper, classifyToolCall, mapUsage } from "./stream-map";
 
@@ -33,27 +36,28 @@ export interface AgyAuth {
   method: AgyAuthMethod;
   apiKey?: string;
   identity: string;
+  epoch?: number;
 }
 
 export interface AgyAcpDeps {
   pool: AgyProcessPool<LiveSession>;
   store: SessionStoreLike;
-  agyPath: string;
   cwd: string;
   /** Resolves the working directory for a specific OpenCode session; falls back to `cwd`. */
-  resolveCwd?: (sessionID: string) => Promise<string | undefined> | string | undefined;
+  resolveCwd?: (sessionID: string) => Effect.Effect<string | undefined, Error>;
   env: NodeJS.ProcessEnv;
   /** Resolves the active credential once per call. */
-  auth: () => Promise<AgyAuth>;
-  ensurePlugin: () => Promise<void>;
-  onModels?: (models: AcpModelInfo[]) => void;
+  auth: () => Effect.Effect<AgyAuth, Error>;
+  /** Install the bridge on first use and return the exact CLI that was checked. */
+  ensurePlugin: () => Effect.Effect<string, Error>;
+  onModels?: (models: AcpModelInfo[], auth: AgyAuth) => void;
   /** Reports the context window size agy advertised in `usage_update.size` for a model. */
-  onContextLimit?: (modelId: string, size: number) => void;
+  onContextLimit?: (modelId: string, size: number, auth: AgyAuth) => void;
   /**
    * Reports the auth outcome of starting agy: `undefined` after a successful
    * `authenticate` + `session/new`, else the auth-required message.
    */
-  onAuthStatus?: (failure: string | undefined) => void;
+  onAuthStatus?: (failure: string | undefined, auth: AgyAuth) => void;
   log: (level: "info" | "warn" | "error", msg: string) => void;
   bridgeConnectTimeoutMs?: number;
   softTimeoutMs?: number;
@@ -70,18 +74,8 @@ export type TurnEvent =
   | { kind: "part"; part: LanguageModelV3StreamPart; bridgeCallId?: string }
   | { kind: "violation"; toolName: string };
 
-/** Small edge-triggered wake-up primitive. */
-class Signal {
-  private waiters: Array<() => void> = [];
-  wait(): Promise<void> {
-    return new Promise((resolve) => this.waiters.push(resolve));
-  }
-  fire(): void {
-    const waiters = this.waiters;
-    this.waiters = [];
-    for (const wake of waiters) wake();
-  }
-}
+/** Bound by the initiating SDK call, not by the lifetime of the pooled process. */
+export type ReportContextLimit = (modelId: string, size: number) => void;
 
 const USAGE_FIELDS = [
   "inputTokens",
@@ -100,12 +94,12 @@ export class LiveTurn {
   readonly parked = new Set<string>();
   /** Bridge `tool-call` parts held until agy parks them via permission or MCP claim. */
   readonly pendingBridgeParts = new Map<string, LanguageModelV3StreamPart>();
-  readonly signal = new Signal();
-  settled?: { result?: PromptResult; error?: unknown };
+  readonly signal = Latch.makeUnsafe();
+  settled?: Exit.Exit<PromptResult, Error>;
   aborted?: unknown;
-  done: Promise<void> = Promise.resolve();
-  detachAbort?: () => void;
-  interruptWrite?: Promise<void>;
+  done: Effect.Effect<void> = Effect.void;
+  detachAbort: (() => void) | undefined;
+  interruptWrite?: Effect.Effect<void>;
   /** True once agy streamed answer text or a tool call (thinking alone does not count). */
   answered = false;
   /** True while this turn carries previously deferred steering blocks not yet committed by a tool-calls pause. */
@@ -115,9 +109,9 @@ export class LiveTurn {
   /** Latest context use agy reported through `usage_update` (tokens). */
   contextUsed?: number;
   /** Unemitted positive `usage_update.used` awaiting the next `tool-calls` step. */
-  pendingStepUsed?: number;
+  pendingStepUsed: number | undefined;
   /** Unemitted cumulative `usage_update._meta.antigravity.turnUsage` awaiting the next `tool-calls` step. */
-  pendingStepTurnUsage?: AcpUsage;
+  pendingStepTurnUsage: AcpUsage | undefined;
   /** Cumulative token counts already emitted across `tool-calls` steps in this turn. */
   readonly emittedUsage: Record<UsageField, number> = {
     inputTokens: 0,
@@ -136,6 +130,7 @@ export class LiveTurn {
     this.detachAbort = undefined;
     if (!signal) return;
     const listener = () => onAbort(signal.reason);
+    if (signal.aborted) return listener();
     signal.addEventListener("abort", listener, { once: true });
     this.detachAbort = () => signal.removeEventListener("abort", listener);
   }
@@ -153,12 +148,21 @@ export interface LiveSessionConfig {
   resumeId?: string;
   /** agy session id of a parent session to fork via `session/fork` when supported. */
   forkFromId?: string;
+  /** When restoring a pre-variant conversation, only the old session should use its old identity. */
+  fresh?: { fingerprint: string; session: NewSessionParams };
 }
 
-function definedOnly<T extends object>(o: T | undefined): Partial<T> {
-  const out: Partial<T> = {};
-  for (const [k, v] of Object.entries(o ?? {})) if (v !== undefined) (out as any)[k] = v;
-  return out;
+function mergeCall(previous: AcpToolCall | undefined, update: AcpToolCall): AcpToolCall {
+  const defined = Object.fromEntries(Object.entries(update).filter(([, value]) => value !== undefined));
+  return { ...previous, ...defined, toolCallId: update.toolCallId };
+}
+
+function missingSession(error: Error): boolean {
+  // Never replay a session agy already attached to, even if a subsequent
+  // model/mode selection failed with a similar-looking RPC error.
+  if (error instanceof SessionSelectionError || !(error instanceof JsonRpcError)) return false;
+  return error.code === -32601 || error.code === -32002 ||
+    /\b(?:unknown|missing|expired|deleted) session\b|\bsession\b.*\b(?:not found|does not exist|expired|unsupported|not supported)\b/i.test(error.message);
 }
 
 function validContextLimit(u: AcpSessionUpdate): number | undefined {
@@ -185,13 +189,13 @@ function validTurnUsage(u: AcpSessionUpdate): AcpUsage | undefined {
 
 /** agy process + MCP bridge + agy session for one OpenCode session. */
 export class LiveSession implements PoolEntry {
-  agySessionId?: string;
-  currentModelId?: string;
-  turn?: LiveTurn;
+  agySessionId: string | undefined;
+  currentModelId: string | undefined;
+  turn: LiveTurn | undefined;
   /** True only while `runLocked` holds the session lock and drives a step. */
   busy = false;
   dead = false;
-  record?: SessionRecord;
+  record: SessionRecord | undefined;
   /** True while the current agy session was resumed from the store (it already holds the history). */
   resumed = false;
   /** True while the current agy session was created via `session/fork` (it already holds the parent's history). */
@@ -208,33 +212,46 @@ export class LiveSession implements PoolEntry {
   private lastContextUsed = 0;
   private lastContextAt = 0;
 
+  get fingerprint(): string {
+    return this.config.fingerprint;
+  }
+
   private constructor(
+    private readonly scope: Scope.Closeable,
     readonly proc: AgyAcpProcess,
     readonly bridge: McpBridge | undefined,
     readonly pending: PendingTools,
     readonly config: LiveSessionConfig,
     private readonly log: AgyAcpDeps["log"],
-    private readonly onContextLimit?: (modelId: string, size: number) => void,
     private readonly now: () => number = Date.now,
   ) {
     // Any exit (idle kill, crash, dispose) frees the bridge and fails pending calls.
     void proc.exited.then(() => {
       this.dead = true;
       this.pending.rejectAll(CANCELLED_TEXT);
-      void this.bridge?.close();
+      this.turn?.detachAbort?.();
+      // The connection rejects pending RPCs on exit. Let the prompt publish
+      // the actual crash (including stderr) before interrupting child fibers.
+      Effect.runFork(Effect.andThen(this.turn?.done ?? Effect.void, Scope.close(scope, Exit.void)));
       for (const listener of this.deadListeners.splice(0)) listener();
     });
     proc.onPermissionRequest((req) => this.onPermission(req));
   }
 
-  static async create(deps: AgyAcpDeps, config: LiveSessionConfig): Promise<LiveSession> {
-    try {
-      await deps.ensurePlugin();
-    } catch (error) {
-      if (error instanceof AgyAcpError) throw error;
-      const detail = error instanceof Error ? error.message : String(error);
-      throw new AgyAcpError("plugin_install", `agy plugin install failed: ${detail}`);
-    }
+  static create(deps: AgyAcpDeps, config: LiveSessionConfig): Promise<LiveSession> {
+    // The pool, not the requesting stream, owns both resources. Transfer this
+    // scope to LiveSession only after startup and the bridge handshake succeed.
+    const scope = Scope.makeUnsafe();
+    return Effect.runPromise(LiveSession.start(deps, config, scope).pipe(
+      Scope.provide(scope),
+      Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
+    ));
+  }
+
+  private static readonly start = Effect.fnUntraced(function* (deps: AgyAcpDeps, config: LiveSessionConfig, scope: Scope.Closeable) {
+    const binaryPath = yield* deps.ensurePlugin().pipe(Effect.mapError((error) =>
+      error instanceof AgyAcpError ? error : new AgyAcpError("plugin_install", `agy plugin install failed: ${error.message}`),
+    ));
     let live: LiveSession | undefined;
     const pending = new PendingTools({
       softTimeoutMs: deps.softTimeoutMs ?? MCP_SOFT_TIMEOUT_MS,
@@ -242,47 +259,43 @@ export class LiveSession implements PoolEntry {
     });
     const bridge = config.sideCall
       ? undefined
-      : await McpBridge.start({
+      : yield* McpBridge.acquire({
           tools: config.tools,
           pending,
           log: (m) => deps.log("warn", m),
         });
-    let proc: AgyAcpProcess | undefined;
-    try {
-      proc = await AgyAcpProcess.start({
-        binaryPath: deps.agyPath,
+    return yield* Effect.gen(function* () {
+      const proc = yield* Effect.acquireRelease(AgyAcpProcess.start({
+        binaryPath,
         ...(config.sideCall ? { args: AGY_SIDE_SPAWN_ARGS } : {}),
         cwd: config.session.cwd,
         env: buildAgyEnv(deps.env, {
           ...(bridge ? { bridgeUrl: bridge.url, bridgeToken: bridge.token } : {}),
           authMethod: config.auth.method,
-          apiKey: config.auth.apiKey,
+          ...(config.auth.apiKey !== undefined ? { apiKey: config.auth.apiKey } : {}),
         }),
         authMethod: config.auth.method,
         ...(deps.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: deps.idleTimeoutMs }),
         ...(deps.controlTimeoutMs === undefined ? {} : { controlTimeoutMs: deps.controlTimeoutMs }),
-      });
-      live = new LiveSession(proc, bridge, pending, config, deps.log, deps.onContextLimit, deps.now);
+      }), (proc) => Effect.promise(() => proc.dispose()));
+      live = new LiveSession(scope, proc, bridge, pending, config, deps.log, deps.now);
       const models = config.resumeId
-        ? await live.resumeOrOpen(config.resumeId)
+        ? yield* live.restore("resume", config.resumeId)
         : config.forkFromId
-          ? await live.forkOrOpen(config.forkFromId)
-          : await live.openSession();
-      deps.onAuthStatus?.(undefined);
-      deps.onModels?.(models);
+          ? yield* live.restore("fork", config.forkFromId)
+          : yield* live.open();
+      deps.onAuthStatus?.(undefined, config.auth);
+      deps.onModels?.(models, config.auth);
       if (config.tools.length > 0 && bridge) {
-        const connected = await bridge.waitForClient(deps.bridgeConnectTimeoutMs ?? BRIDGE_CONNECT_TIMEOUT_MS);
-        if (!connected) throw new AgyAcpError("bridge_unreachable", BRIDGE_NOT_CONNECTED_TEXT);
+        const connected = yield* bridge.awaitClient(deps.bridgeConnectTimeoutMs ?? BRIDGE_CONNECT_TIMEOUT_MS);
+        if (!connected) return yield* Effect.fail(new AgyAcpError("bridge_unreachable", BRIDGE_NOT_CONNECTED_TEXT));
       }
       return live;
-    } catch (error) {
-      const classified = classifyAgyError(error);
-      if (classified.code === "auth_required") deps.onAuthStatus?.(classified.message);
-      await proc?.dispose();
-      await bridge?.close();
-      throw error;
-    }
-  }
+    }).pipe(Effect.tapError((error) => Effect.sync(() => {
+      const classified = classifyAgyError(error instanceof SessionSelectionError ? error.cause : error);
+      if (classified.code === "auth_required") deps.onAuthStatus?.(classified.message, config.auth);
+    })));
+  });
 
   /** Runs `listener` once the agy process has exited (immediately if it already has). */
   onDead(listener: () => void): void {
@@ -301,7 +314,7 @@ export class LiveSession implements PoolEntry {
   }
 
   /** Closes the current agy session (if any) and clears per-session state, keeping the agy process warm. */
-  async closeSession(): Promise<void> {
+  readonly close = Effect.fnUntraced(function* (this: LiveSession) {
     this.toolCalls.clear();
     this.callOrder.length = 0;
     this.deferredBlocks.length = 0;
@@ -315,8 +328,8 @@ export class LiveSession implements PoolEntry {
     this.forked = false;
     this.lastContextUsed = 0;
     this.lastContextAt = 0;
-    if (prev) await this.proc.closeSession(prev);
-  }
+    if (prev) yield* this.proc.closeSession(prev);
+  });
 
   /** Records the latest positive context size so the next step/turn knows the cacheable prefix. */
   recordContextUsed(used: number | undefined): void {
@@ -381,83 +394,69 @@ export class LiveSession implements PoolEntry {
   }
 
   /** Opens a new agy session (closing the current one, if any). */
-  async openSession(): Promise<AcpModelInfo[]> {
-    await this.closeSession();
-    this.resumed = false;
-    this.forked = false;
+  readonly open = Effect.fnUntraced(function* (this: LiveSession) {
+    yield* this.close();
+    if (this.config.fresh) {
+      this.config.session = this.config.fresh.session;
+      this.config.fingerprint = this.config.fresh.fingerprint;
+      delete this.config.fresh;
+    }
     this.needsPendingTurnRecovery = false;
     this.needsFreshSync = false;
-    this.record = undefined;
-    const res = await this.proc.newSession(this.config.session);
+    const res = yield* this.proc.newSession(this.config.session);
     this.agySessionId = res.sessionId;
     this.currentModelId = res.currentModelId ?? this.config.session.modelId;
     return res.models;
-  }
+  });
 
   /**
-   * Reattaches the stored agy session so history and prompt cache survive a process restart.
-   * Falls back to a new session when agy cannot resume it (expired, deleted, other machine).
+   * Reattach or fork a persisted session with its cached history. Only a missing
+   * session or unsupported method can safely fall back to opening a fresh one.
    */
-  async resumeOrOpen(sessionId: string): Promise<AcpModelInfo[]> {
-    try {
-      const res = await this.proc.resumeSession(sessionId, this.config.session);
-      this.agySessionId = res.sessionId;
-      this.currentModelId = res.currentModelId ?? this.config.session.modelId;
-      this.resumed = true;
-      return res.models;
-    } catch (error) {
-      if (this.dead) throw error;
-      const detail = error instanceof Error ? error.message : String(error);
-      this.log("warn", `agy session/resume failed, opening a new session: ${detail}`);
-      return this.openSession();
+  readonly restore = Effect.fnUntraced(function* (this: LiveSession, mode: "resume" | "fork", sessionId: string) {
+    if (mode === "fork") {
+      if (!this.proc.supportsFork) return yield* this.open();
+      yield* this.close();
     }
-  }
-
-  /**
-   * Forks a persisted agy session into a fresh session UUID that inherits its structured history.
-   * Falls back to a new session when agy does not advertise `session/fork` or rejects the fork.
-   */
-  async forkOrOpen(sourceSessionId: string): Promise<AcpModelInfo[]> {
-    await this.closeSession();
-    if (!this.proc.supportsFork) return this.openSession();
-    try {
-      const res = await this.proc.forkSession(sourceSessionId, this.config.session);
-      this.agySessionId = res.sessionId;
-      this.currentModelId = res.currentModelId ?? this.config.session.modelId;
-      this.forked = true;
-      return res.models;
-    } catch (error) {
-      if (this.dead || this.proc.connectionClosed) throw error;
-      const detail = error instanceof Error ? error.message : String(error);
-      this.log("warn", `agy session/fork failed, opening a new session: ${detail}`);
-      return this.openSession();
-    }
-  }
+    const restore = mode === "resume"
+      ? this.proc.resumeSession(sessionId, this.config.session)
+      : this.proc.forkSession(sessionId, this.config.session);
+    const res = yield* restore.pipe(Effect.catchIf(
+      (error) => !this.dead && !this.proc.connectionClosed && missingSession(error),
+      (error) => Effect.sync(() => {
+        this.log("warn", `agy session/${mode} failed, opening a new session: ${error.message}`);
+        return undefined;
+      }),
+    ));
+    if (!res) return yield* this.open();
+    this.agySessionId = res.sessionId;
+    this.currentModelId = res.currentModelId ?? this.config.session.modelId;
+    this.resumed = mode === "resume";
+    this.forked = mode === "fork";
+    return res.models;
+  });
 
   /** Switches the active model on the live agy session in place when needed. */
-  async ensureModel(modelId: string): Promise<void> {
-    if (!this.agySessionId || this.currentModelId === modelId) {
+  readonly selectModel = Effect.fnUntraced(function* (this: LiveSession, modelId: string, report?: ReportContextLimit) {
+    const sessionId = this.agySessionId;
+    if (!sessionId || this.currentModelId === modelId) {
       this.config.session.modelId = modelId;
       return;
     }
     let observedSize: number | undefined;
-    const unsubscribe = this.proc.onUpdate(this.agySessionId, (u) => {
+    const unsubscribe = this.proc.onUpdate(sessionId, (u) => {
       const size = validContextLimit(u);
       if (size !== undefined) observedSize = size;
     });
-    try {
-      await this.proc.setModel(this.agySessionId, modelId);
-    } finally {
-      unsubscribe();
-    }
+    yield* this.proc.setModel(sessionId, modelId).pipe(Effect.ensuring(Effect.sync(unsubscribe)));
     this.config.session.modelId = modelId;
     this.currentModelId = modelId;
-    if (observedSize !== undefined) this.onContextLimit?.(modelId, observedSize);
-  }
+    if (observedSize !== undefined) report?.(modelId, observedSize);
+  });
 
   private onPermission(req: AcpPermissionRequest): AcpPermissionResponse {
     const id = req.toolCall?.toolCallId;
-    const toolCall = { ...this.toolCalls.get(id), ...definedOnly(req.toolCall) } as AcpToolCall;
+    const toolCall = mergeCall(this.toolCalls.get(id), req.toolCall);
     if (this.config.sideCall) {
       this.log("warn", `agy-acp: rejected agy tool ${toolCall.name ?? "(unknown)"} (call ${id}) in side call`);
       const reject = req.options?.find((o) => o.kind === "reject_once");
@@ -483,7 +482,7 @@ export class LiveSession implements PoolEntry {
     if (!turn) return;
     turn.parked.add(id);
     this.flushParkedBridgeCalls(turn);
-    turn.signal.fire();
+    turn.signal.openUnsafe();
   }
 
   private flushParkedBridgeCalls(turn: LiveTurn): void {
@@ -502,13 +501,16 @@ export class LiveSession implements PoolEntry {
     this.flushParkedBridgeCalls(turn);
   }
 
-  startTurn(blocks: AcpContentBlock[], idPrefix = ""): LiveTurn {
-    const sessionId = this.agySessionId!;
+  readonly startTurn = Effect.fnUntraced(function* (
+    this: LiveSession, blocks: AcpContentBlock[], idPrefix = "", report?: ReportContextLimit,
+  ) {
+    const sessionId = this.agySessionId;
+    if (!sessionId) return yield* Effect.fail(new Error("Cannot prompt agy without an open session"));
     const turn = new LiveTurn(idPrefix);
     this.turn = turn;
     const unsubscribe = this.proc.onUpdate(sessionId, (u) => {
       if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
-        const merged = { ...this.toolCalls.get(u.toolCallId), ...definedOnly(u as AcpToolCall) } as AcpToolCall;
+        const merged = mergeCall(this.toolCalls.get(u.toolCallId), u);
         this.toolCalls.set(u.toolCallId, merged);
       }
       if (
@@ -527,15 +529,16 @@ export class LiveSession implements PoolEntry {
       const contextSize = validContextLimit(u);
       if (contextSize !== undefined) {
         const modelId = this.currentModelId ?? this.config.session.modelId;
-        if (modelId) this.onContextLimit?.(modelId, contextSize);
+        if (modelId) report?.(modelId, contextSize);
       }
       const ev = turn.mapper.map(u);
       const terminalOnArrival =
         u.sessionUpdate === "tool_call" && (u.status === "failed" || u.status === "completed");
       if (ev.bridgeCall && (this.config.sideCall || terminalOnArrival)) {
         // Side calls have no bridge, and already-terminal tool_call updates will never park.
-        ev.parts = ev.parts.filter((p) => !(p.type === "tool-call" && p.toolCallId === ev.bridgeCall!.callId));
-        ev.bridgeCall = undefined;
+        const { callId } = ev.bridgeCall;
+        ev.parts = ev.parts.filter((p) => !(p.type === "tool-call" && p.toolCallId === callId));
+        delete ev.bridgeCall;
       }
       if (ev.bridgeCall) {
         this.pending.expect(ev.bridgeCall);
@@ -554,7 +557,7 @@ export class LiveSession implements PoolEntry {
         turn.queue.push({ kind: "violation", toolName: ev.violation.toolName });
         this.proc.cancel(sessionId);
       }
-      turn.signal.fire();
+      turn.signal.openUnsafe();
     });
     const cleanupOnSettle = () => {
       for (const id of [...turn.pendingBridgeParts.keys()]) {
@@ -564,28 +567,21 @@ export class LiveSession implements PoolEntry {
         this.pending.abandonById(id);
       }
     };
-    turn.done = this.proc.prompt(sessionId, blocks).then(
-      (result) => {
-        try {
-          cleanupOnSettle();
-        } finally {
-          turn.settled = { result };
-        }
-      },
-      (error) => {
-        try {
-          cleanupOnSettle();
-        } finally {
-          turn.settled = { error };
-        }
-      },
+    // A prompt outlives the SDK stream when parked on MCP. Its own finalizer
+    // publishes the result and wakes the next reader, even on a process crash.
+    const prompt = this.proc.prompt(sessionId, blocks).pipe(
+      Effect.ensuring(Effect.sync(cleanupOnSettle)),
+      Effect.ensuring(Effect.sync(unsubscribe)),
+      Effect.onExit((exit) => Effect.sync(() => {
+        turn.settled = exit;
+        turn.detachAbort?.();
+        turn.signal.openUnsafe();
+      })),
     );
-    void turn.done.finally(() => {
-      unsubscribe();
-      turn.signal.fire();
-    });
+    const fiber = yield* Effect.forkIn(prompt, this.scope, { startImmediately: true });
+    turn.done = Effect.asVoid(Fiber.await(fiber));
     return turn;
-  }
+  });
 
   /** Cancels the open turn (if any) and fails every pending bridge call. */
   cancelTurn(): void {
@@ -594,11 +590,10 @@ export class LiveSession implements PoolEntry {
     this.pending.rejectAll(CANCELLED_TEXT);
   }
 
-  async dispose(): Promise<void> {
+  dispose(): Promise<void> {
     this.deferredBlocks.length = 0;
     this.turn?.detachAbort?.();
     this.pending.rejectAll(CANCELLED_TEXT);
-    await this.proc.dispose();
-    await this.bridge?.close();
+    return Effect.runPromise(Scope.close(this.scope, Exit.void));
   }
 }

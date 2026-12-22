@@ -1,8 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { Effect } from "effect";
 import { CANCELLED_TEXT, MCP_SOFT_TIMEOUT_MS, STILL_RUNNING_TEXT, TOOL_REMOVED_TEXT } from "../../src/acp/constants";
 import { McpBridge, PendingTools, type BridgeToolDef } from "../../src/acp/mcp-bridge";
+import { startBridge } from "../fixtures/mcp-bridge";
 
 const TOOLS: BridgeToolDef[] = [
   {
@@ -19,13 +23,14 @@ const TOOLS: BridgeToolDef[] = [
 ];
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const waitForClient = (bridge: McpBridge, timeoutMs: number) => Effect.runPromise(bridge.awaitClient(timeoutMs));
 let cleanup: Array<() => Promise<void>> = [];
 
 async function setup(softTimeoutMs: number | null = null, tools: BridgeToolDef[] = TOOLS) {
-  const pending = new PendingTools({ softTimeoutMs });
+  const claimed = Promise.withResolvers<string>();
+  const pending = new PendingTools({ softTimeoutMs, onClaim: claimed.resolve });
   const logs: string[] = [];
-  const bridge = await McpBridge.start({ tools, pending, log: (m) => logs.push(m) });
-  cleanup.push(() => bridge.close());
+  const { bridge, close } = await startBridge({ tools, pending, log: (m) => logs.push(m) });
   const client = new Client({ name: "t", version: "1" });
   await client.connect(
     new StreamableHTTPClientTransport(new URL(bridge.url), {
@@ -33,11 +38,13 @@ async function setup(softTimeoutMs: number | null = null, tools: BridgeToolDef[]
     }),
   );
   cleanup.push(() => client.close());
-  return { pending, bridge, client, logs };
+  return { pending, bridge, close, client, logs, claimed: claimed.promise };
 }
 
-function text(result: any): string {
-  return result.content[0].text;
+function text(result: unknown): string {
+  const [first] = CallToolResultSchema.parse(result).content;
+  if (first?.type !== "text") throw new Error("Expected MCP text content");
+  return first.text;
 }
 
 afterEach(async () => {
@@ -49,8 +56,7 @@ afterEach(async () => {
 describe("McpBridge", () => {
   it("lists_tools", async () => {
     const pending = new PendingTools({ softTimeoutMs: null });
-    const bridge = await McpBridge.start({ tools: TOOLS, pending });
-    cleanup.push(() => bridge.close());
+    const { bridge } = await startBridge({ tools: TOOLS, pending });
     const client = new Client({ name: "t", version: "1" });
     await client.connect(
       new StreamableHTTPClientTransport(new URL(bridge.url), {
@@ -62,21 +68,19 @@ describe("McpBridge", () => {
     expect(listed.tools.map((t) => t.name)).toEqual(["read", "ping"]);
     expect(listed.tools[0]!.inputSchema).toMatchObject({ required: ["path"] });
     expect(listed.tools[0]!.description).toBe("read a file");
-    expect(await bridge.waitForClient(10)).toBe(true);
+    expect(await waitForClient(bridge, 10)).toBe(true);
   });
 
   it("wait_for_client_times_out", async () => {
     const pending = new PendingTools({ softTimeoutMs: null });
-    const bridge = await McpBridge.start({ tools: TOOLS, pending });
-    cleanup.push(() => bridge.close());
-    expect(await bridge.waitForClient(20)).toBe(false);
+    const { bridge } = await startBridge({ tools: TOOLS, pending });
+    expect(await waitForClient(bridge, 20)).toBe(false);
   });
 
   it("wait_for_client resolves when client arrives later", async () => {
     const pending = new PendingTools({ softTimeoutMs: null });
-    const bridge = await McpBridge.start({ tools: TOOLS, pending });
-    cleanup.push(() => bridge.close());
-    const waiting = bridge.waitForClient(5000);
+    const { bridge } = await startBridge({ tools: TOOLS, pending });
+    const waiting = waitForClient(bridge, 5000);
     const client = new Client({ name: "t", version: "1" });
     await client.connect(
       new StreamableHTTPClientTransport(new URL(bridge.url), {
@@ -89,14 +93,14 @@ describe("McpBridge", () => {
   });
 
   it("call_waits_for_resolve", async () => {
-    const { pending, client } = await setup();
+    const { pending, client, claimed } = await setup();
     pending.expect({ callId: "t1", toolName: "read", input: { path: "a" } });
     let done = false;
     const p = client.callTool({ name: "read", arguments: { path: "a" } }).then((r) => {
       done = true;
       return r;
     });
-    await sleep(50);
+    expect(await claimed).toBe("t1");
     expect(done).toBe(false);
     expect(pending.size).toBe(1);
     expect(pending.resolve("t1", { text: "ok", isError: false })).toBe(true);
@@ -280,10 +284,10 @@ describe("McpBridge", () => {
   });
 
   it("rejectAll", async () => {
-    const { pending, client } = await setup();
+    const { pending, client, claimed } = await setup();
     pending.expect({ callId: "t1", toolName: "read", input: { path: "a" } });
     const p = client.callTool({ name: "read", arguments: { path: "a" } });
-    await sleep(50);
+    expect(await claimed).toBe("t1");
     pending.rejectAll(CANCELLED_TEXT);
     const r = await p;
     expect(r.isError).toBe(true);
@@ -295,12 +299,8 @@ describe("McpBridge", () => {
     bridge.setActiveTools(new Set(["read"]));
     pending.expect({ callId: "t1", toolName: "ping", input: {} });
 
-    const removed = await Promise.race([
-      client.callTool({ name: "ping", arguments: {} }),
-      sleep(500).then(() => "parked"),
-    ]);
-    expect(removed).not.toBe("parked");
-    expect((removed as any).isError).toBe(true);
+    const removed = await client.callTool({ name: "ping", arguments: {} });
+    expect(removed.isError).toBe(true);
     expect(text(removed)).toBe(TOOL_REMOVED_TEXT);
 
     // Abandoned entry routes any subsequent OpenCode result as a late result and clears pending.
@@ -331,8 +331,7 @@ describe("McpBridge", () => {
 
   it("rejects_missing_token", async () => {
     const pending = new PendingTools({ softTimeoutMs: null });
-    const bridge = await McpBridge.start({ tools: TOOLS, pending });
-    cleanup.push(() => bridge.close());
+    const { bridge } = await startBridge({ tools: TOOLS, pending });
     const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
     const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
     const none = await fetch(bridge.url, { method: "POST", headers, body });
@@ -350,31 +349,51 @@ describe("McpBridge", () => {
     });
     expect(sameLen.status).toBe(401);
     expect(bridge.token).toMatch(/^[0-9a-f]{64}$/);
-    expect(await bridge.waitForClient(10)).toBe(false);
+    expect(await waitForClient(bridge, 10)).toBe(false);
   });
 
   it("close releases the port and is idempotent", async () => {
     const pending = new PendingTools({ softTimeoutMs: null });
-    const bridge = await McpBridge.start({ tools: TOOLS, pending });
+    const { bridge, close } = await startBridge({ tools: TOOLS, pending });
     expect(bridge.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
-    await bridge.close();
-    await bridge.close();
+    await close();
+    await close();
     await expect(fetch(bridge.url, { method: "POST" })).rejects.toThrow();
+  });
+
+  it("releases the listener and outstanding waits when session startup fails", async () => {
+    const pending = new PendingTools({ softTimeoutMs: null });
+    let url = "";
+    let waiting: Promise<boolean> | undefined;
+    let claimed: ReturnType<PendingTools["claim"]> | undefined;
+    const session = Effect.gen(function* () {
+      const bridge = yield* McpBridge.acquire({ tools: TOOLS, pending });
+      url = bridge.url;
+      waiting = waitForClient(bridge, 60_000);
+      pending.expect({ callId: "a", toolName: "ping", input: {} });
+      claimed = pending.claim("ping", {});
+      return yield* Effect.fail(new Error("session startup failed"));
+    });
+    await expect(Effect.runPromise(Effect.scoped(session))).rejects.toThrow("session startup failed");
+    await expect(waiting).resolves.toBe(false);
+    await expect(claimed).resolves.toEqual({ text: CANCELLED_TEXT, isError: true });
+    expect(pending.size).toBe(0);
+    await expect(fetch(url, { method: "POST" })).rejects.toThrow();
   });
 
   it("close immediately resolves pending waitForClient to false and clears its timer", async () => {
     const pending = new PendingTools({ softTimeoutMs: null });
-    const bridge = await McpBridge.start({ tools: TOOLS, pending });
+    const { bridge, close } = await startBridge({ tools: TOOLS, pending });
     const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
     const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout");
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const waiting = bridge.waitForClient(60_000);
+      const waiting = waitForClient(bridge, 60_000);
       const waitCallIdx = setTimeoutSpy.mock.calls.findIndex(([, ms]) => ms === 60_000);
       expect(waitCallIdx).toBeGreaterThanOrEqual(0);
       waitTimer = setTimeoutSpy.mock.results[waitCallIdx]!.value;
 
-      await bridge.close();
+      await close();
 
       const result = await Promise.race([waiting, sleep(200).then(() => "hung")]);
       expect(result).toBe(false);
@@ -388,11 +407,11 @@ describe("McpBridge", () => {
 
   it("waitForClient after close immediately resolves to false without arming a timer", async () => {
     const pending = new PendingTools({ softTimeoutMs: null });
-    const bridge = await McpBridge.start({ tools: TOOLS, pending });
-    await bridge.close();
+    const { bridge, close } = await startBridge({ tools: TOOLS, pending });
+    await close();
     const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
     try {
-      const result = await Promise.race([bridge.waitForClient(50), sleep(200).then(() => "hung")]);
+      const result = await Promise.race([waitForClient(bridge, 50), sleep(200).then(() => "hung")]);
       expect(result).toBe(false);
       expect(setTimeoutSpy.mock.calls.some(([, ms]) => ms === 50)).toBe(false);
     } finally {
@@ -401,11 +420,11 @@ describe("McpBridge", () => {
   });
 
   it("waitForClient returns false after close even if a client connected earlier", async () => {
-    const { bridge, client } = await setup();
+    const { bridge, close, client } = await setup();
     await client.listTools();
-    expect(await bridge.waitForClient(10)).toBe(true);
-    await bridge.close();
-    expect(await bridge.waitForClient(10)).toBe(false);
+    expect(await waitForClient(bridge, 10)).toBe(true);
+    await close();
+    expect(await waitForClient(bridge, 10)).toBe(false);
   });
 });
 
@@ -434,8 +453,7 @@ describe("McpBridge resilience", () => {
         },
       },
     ];
-    const bridge = await McpBridge.start({ tools, pending });
-    cleanup.push(() => bridge.close());
+    const { bridge } = await startBridge({ tools, pending });
     const client = await connect(bridge);
     expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["strict"]);
     const bad = await client.callTool({ name: "strict", arguments: { n: "x" } });
@@ -449,8 +467,7 @@ describe("McpBridge resilience", () => {
     const tools: BridgeToolDef[] = [
       { name: "weird", inputSchema: { type: "object", properties: { a: { type: "nonsense" } } } },
     ];
-    const bridge = await McpBridge.start({ tools, pending, log: (m) => logs.push(m) });
-    cleanup.push(() => bridge.close());
+    const { bridge } = await startBridge({ tools, pending, log: (m) => logs.push(m) });
     expect(logs.some((l) => l.includes("weird"))).toBe(true);
     const client = await connect(bridge);
     pending.expect({ callId: "w1", toolName: "weird", input: { a: 5 } });
@@ -461,8 +478,7 @@ describe("McpBridge resilience", () => {
 
   it("reinitialize_after_client_restart", async () => {
     const pending = new PendingTools({ softTimeoutMs: null });
-    const bridge = await McpBridge.start({ tools: TOOLS, pending });
-    cleanup.push(() => bridge.close());
+    const { bridge } = await startBridge({ tools: TOOLS, pending });
     const a = new Client({ name: "a", version: "1" });
     await a.connect(
       new StreamableHTTPClientTransport(new URL(bridge.url), {
@@ -478,10 +494,34 @@ describe("McpBridge resilience", () => {
     expect(text(r)).toBe("after-swap");
   });
 
+  it("keeps the live client connected if the replacement transport cannot start", async () => {
+    const { bridge, client } = await setup();
+    const connect = vi.spyOn(Server.prototype, "connect").mockRejectedValueOnce(new Error("transport failed"));
+    try {
+      const response = await fetch(bridge.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${bridge.token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "new", version: "1" } },
+        }),
+      });
+      expect(response.status).toBe(500);
+      expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(["read", "ping"]);
+    } finally {
+      connect.mockRestore();
+    }
+  });
+
   it("malformed JSON body gets 400", async () => {
     const pending = new PendingTools({ softTimeoutMs: null });
-    const bridge = await McpBridge.start({ tools: TOOLS, pending });
-    cleanup.push(() => bridge.close());
+    const { bridge } = await startBridge({ tools: TOOLS, pending });
     const res = await fetch(bridge.url, {
       method: "POST",
       headers: {

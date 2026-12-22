@@ -8,6 +8,7 @@ import {
   type LanguageModelV3Message,
   type LanguageModelV3StreamPart,
 } from "@ai-sdk/provider";
+import { Effect, Latch } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AGY_ACP_PROVIDER_ID,
@@ -28,10 +29,12 @@ import {
   type AgyAcpDeps,
 } from "../../src/acp/language-model";
 import { McpBridge, PendingTools } from "../../src/acp/mcp-bridge";
+import { catalogModels } from "../../src/acp/model-variants";
 import { decidePermission } from "../../src/acp/permission";
 import { AgyProcessPool } from "../../src/acp/process";
-import { lockSession } from "../../src/acp/session-lock";
-import { SessionStore } from "../../src/acp/session-sync";
+import type { SessionRecord } from "../../src/acp/session-sync";
+import { lockSession } from "../fixtures/session-lock";
+import { SessionStore } from "../fixtures/session-store";
 
 const fixture = path.resolve(__dirname, "../fixtures/fake-acp-agent.mjs");
 
@@ -66,15 +69,39 @@ const toolResult = (id: string, value: string, toolName = "read"): LanguageModel
   content: [{ type: "tool-result", toolCallId: id, toolName, output: { type: "text", value } }],
 });
 
+interface Received {
+  kind: "recv";
+  message: {
+    method?: string;
+    params: {
+      cwd?: string;
+      sessionId?: string;
+      modelId?: string;
+      mcpServers?: unknown[];
+      prompt: Array<{ type: string; text?: string }>;
+      _meta: { antigravity: { systemPrompt: { append: string } } };
+    };
+    result: { outcome?: unknown };
+  };
+}
+
+type BridgeLog = {
+  kind: "bridge";
+  method: string;
+  response: { result: { content?: Array<{ text?: string }>; tools?: unknown[] } };
+};
+type StartLog = { kind: "start"; cwd: string; argv: string[]; env: Record<string, string> };
+type LogEntry = Received | BridgeLog | StartLog;
+
 interface Harness {
   dir: string;
   deps: AgyAcpDeps;
   model: AgyAcpLanguageModel;
-  entries: () => any[];
-  recv: (method: string) => any[];
-  replies: () => any[];
-  bridge: (method: string) => any[];
-  starts: () => any[];
+  entries: () => LogEntry[];
+  recv: (method: string) => Received[];
+  replies: () => Received[];
+  bridge: (method: string) => BridgeLog[];
+  starts: () => StartLog[];
 }
 
 let pools: AgyProcessPool<LiveSession>[] = [];
@@ -109,15 +136,14 @@ function harness(
   const deps: AgyAcpDeps = {
     pool,
     store: o.store ?? new SessionStore(path.join(dir, "sessions.json")),
-    agyPath: launcher,
     cwd: dir,
     env: { PATH: process.env.PATH, FAKE_ACP_SCENARIO: scenario, FAKE_ACP_LOG: log, ...o.env },
-    auth: async () => ({ method: "oauth-personal", identity: "none" }),
-    ensurePlugin: vi.fn(async () => {}),
+    auth: () => Effect.succeed({ method: "oauth-personal", identity: "none" }),
+    ensurePlugin: vi.fn(() => Effect.succeed(launcher)),
     log: vi.fn(),
     ...o.deps,
   };
-  const entries = () =>
+  const entries = (): LogEntry[] =>
     existsSync(log)
       ? readFileSync(log, "utf8")
           .split("\n")
@@ -129,9 +155,9 @@ function harness(
     deps,
     model: new AgyAcpLanguageModel(o.modelId ?? "m1", deps),
     entries,
-    recv: (method) => entries().filter((e) => e.kind === "recv" && e.message.method === method),
-    replies: () => entries().filter((e) => e.kind === "recv" && e.message.method === undefined),
-    bridge: (method) => entries().filter((e) => e.kind === "bridge" && e.method === method),
+    recv: (method) => entries().filter((e): e is Received => e.kind === "recv" && e.message.method === method),
+    replies: () => entries().filter((e): e is Received => e.kind === "recv" && e.message.method === undefined),
+    bridge: (method) => entries().filter((e): e is BridgeLog => e.kind === "bridge" && e.method === method),
     starts: () => entries().filter((e) => e.kind === "start"),
   };
 }
@@ -180,10 +206,37 @@ function trackClaims() {
   return (pending: PendingTools) => counts.get(pending) ?? 0;
 }
 
-const finishOf = (parts: LanguageModelV3StreamPart[]) => parts.find((p) => p.type === "finish") as any;
-const errorsOf = (parts: LanguageModelV3StreamPart[]) => parts.filter((p) => p.type === "error") as any[];
+function at<T>(items: T[], index = 0): T {
+  const item = items[index];
+  if (item === undefined) throw new Error(`Expected item ${index}, got ${items.length} entries`);
+  return item;
+}
+
+async function savedRecord(h: Harness, key = "ses-1") {
+  const record = await Effect.runPromise(h.deps.store.get(key));
+  if (!record) throw new Error(`No session record for ${key}`);
+  return record;
+}
+
+const paramsOf = (h: Harness, method: string, index = 0) => at(h.recv(method), index).message.params;
+
+const maybeFinish = (parts: LanguageModelV3StreamPart[]) => parts.find((p) => p.type === "finish");
+function finishOf(parts: LanguageModelV3StreamPart[]) {
+  const finish = maybeFinish(parts);
+  if (!finish) throw new Error("Expected a finish part", { cause: parts.find((p) => p.type === "error")?.error });
+  return finish;
+}
+const errorsOf = (parts: LanguageModelV3StreamPart[]) => parts.filter((p) => p.type === "error").map(({ error }) => {
+  if (!(error instanceof Error)) throw new Error("Expected an Error in the stream", { cause: error });
+  return { error };
+});
+function assertApiError(error: unknown): asserts error is APICallError & { cause: AgyAcpError; responseBody: string } {
+  if (!APICallError.isInstance(error) || !(error.cause instanceof AgyAcpError) || typeof error.responseBody !== "string") {
+    throw new Error("Expected API call failure with provider cause and response body", { cause: error });
+  }
+}
 const promptTexts = (h: Harness) =>
-  h.recv("session/prompt").map((e) => e.message.params.prompt.map((b: any) => b.text ?? `[${b.type}]`));
+  h.recv("session/prompt").map((e) => e.message.params.prompt.map((b) => b.text ?? `[${b.type}]`));
 const bridgeTexts = (h: Harness) =>
   h.bridge("tools/call").map((e) => e.response?.result?.content?.[0]?.text as string | undefined);
 const permissionReplies = (h: Harness) =>
@@ -201,9 +254,10 @@ describe("AgyAcpLanguageModel", () => {
       ],
       { env: {} },
     );
-    h.deps.ensurePlugin = vi.fn(async () => {
+    h.deps.ensurePlugin = vi.fn(() => Effect.sync(() => {
       logExistedAtInstall = h.starts().length > 0;
-    });
+      return path.join(h.dir, "agy");
+    }));
     expect(h.model.specificationVersion).toBe("v3");
     expect(h.model.provider).toBe("google-agy-acp");
     expect(h.model.modelId).toBe("m1");
@@ -211,7 +265,7 @@ describe("AgyAcpLanguageModel", () => {
 
     const parts = await run(h, opts([system("You are OpenCode."), system("Be terse."), user("hi")], { tools: [READ_TOOL] }));
     expect(parts[0]).toEqual({ type: "stream-start", warnings: [] });
-    expect(parts.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["Hel", "lo"]);
+    expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["Hel", "lo"]);
     expect(parts.some((p) => p.type === "reasoning-delta")).toBe(true);
     expect(parts.filter((p) => p.type === "text-start")).toHaveLength(1);
     expect(parts.filter((p) => p.type === "text-end")).toHaveLength(1);
@@ -223,21 +277,21 @@ describe("AgyAcpLanguageModel", () => {
 
     expect(h.deps.ensurePlugin).toHaveBeenCalledTimes(1);
     expect(logExistedAtInstall).toBe(false);
-    const start = h.starts()[0];
+    const start = at(h.starts());
     expect(start.argv).toEqual(["acp", "--agent", "opencode"]);
     expect(start.env.AGY_ACP_BRIDGE_URL).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
     expect(start.env.AGY_ACP_BRIDGE_TOKEN).toBe("set");
-    const newParams = h.recv("session/new")[0].message.params;
+    const newParams = paramsOf(h, "session/new");
     expect(newParams.mcpServers).toEqual([]);
     const append: string = newParams._meta.antigravity.systemPrompt.append;
     expect(append.startsWith("You are OpenCode.\n\nBe terse.")).toBe(true);
     expect(append).toContain("- read(path: string): Read a file");
-    expect(h.recv("authenticate")[0].message.params).toEqual({ methodId: "oauth-personal" });
+    expect(paramsOf(h, "authenticate")).toEqual({ methodId: "oauth-personal" });
     expect(promptTexts(h)).toEqual([["hi"]]);
 
-    const record = await h.deps.store.get("ses-1");
+    const record = await savedRecord(h);
     expect(record).toMatchObject({ agySessionId: "s1", interrupted: false });
-    expect(record!.messageHashes).toHaveLength(1);
+    expect(record.messageHashes).toHaveLength(1);
   });
 
   it("reports agy context use on tool-call steps from usage_update", async () => {
@@ -784,7 +838,8 @@ describe("AgyAcpLanguageModel", () => {
     ]);
     const history = [user("read a")];
     const first = await run(h, opts(history, { tools: [READ_TOOL] }));
-    const call = first.find((p) => p.type === "tool-call") as any;
+    const call = first.find((p) => p.type === "tool-call");
+    if (!call) throw new Error("Expected a tool call");
     expect(call).toEqual({ type: "tool-call", toolCallId: "t1", toolName: "read", input: '{"path":"a"}' });
     expect(call.providerExecuted).toBeUndefined();
     const f1 = finishOf(first);
@@ -799,10 +854,10 @@ describe("AgyAcpLanguageModel", () => {
       opts([...history, assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], { tools: [READ_TOOL] }),
     );
     expect(bridgeTexts(h)).toEqual(["file A"]);
-    expect(second.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["done"]);
+    expect(second.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["done"]);
     expect(finishOf(second).finishReason.unified).toBe("stop");
     expect(h.recv("session/prompt")).toHaveLength(1);
-    expect((await h.deps.store.get("ses-1"))!.messageHashes).toHaveLength(3);
+    expect((await savedRecord(h)).messageHashes).toHaveLength(3);
   });
 
   it("emits concurrent bridge calls in one step and resolves them in issue order", async () => {
@@ -821,7 +876,7 @@ describe("AgyAcpLanguageModel", () => {
       },
     ]);
     const first = await run(h, opts([user("read both")], { tools: [READ_TOOL] }));
-    expect(first.filter((p) => p.type === "tool-call").map((p: any) => p.toolCallId)).toEqual(["t1", "t2"]);
+    expect(first.filter((p) => p.type === "tool-call").map((p) => p.toolCallId)).toEqual(["t1", "t2"]);
     expect(finishOf(first).finishReason.unified).toBe("tool-calls");
 
     const live = h.deps.pool.get("ses-1")!;
@@ -878,7 +933,7 @@ describe("AgyAcpLanguageModel", () => {
     const prompts = promptTexts(h);
     expect(prompts).toHaveLength(2);
     expect(prompts[1]![0]).toBe('<tool-result id="t1">\nlate A\n</tool-result>');
-    expect((await h.deps.store.get("ses-1"))!.interrupted).toBe(false);
+    expect((await savedRecord(h)).interrupted).toBe(false);
   });
 
   it("uses distinct part ids when a follow-up turn runs after draining a resumed turn", async () => {
@@ -913,7 +968,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(finishOf(second).finishReason.unified).toBe("stop");
     const startIds = second
       .filter((p) => p.type === "text-start" || p.type === "reasoning-start")
-      .map((p: any) => p.id);
+      .map((p) => p.id);
     expect(startIds).toHaveLength(4);
     expect(new Set(startIds).size).toBe(startIds.length);
   });
@@ -956,7 +1011,7 @@ describe("AgyAcpLanguageModel", () => {
     const parts = await run(h, opts([user("hi")], { tools: [READ_TOOL] }));
     const errors = errorsOf(parts);
     expect(errors).toHaveLength(1);
-    expect(errors[0].error.message).toBe(BRIDGE_NOT_CONNECTED_TEXT);
+    expect(at(errors).error.message).toBe(BRIDGE_NOT_CONNECTED_TEXT);
     expect(h.recv("session/prompt")).toHaveLength(0);
     expect(h.deps.pool.get("ses-1")).toBeUndefined();
     await waitFor(() => h.entries().length > 0);
@@ -969,8 +1024,8 @@ describe("AgyAcpLanguageModel", () => {
     const parts = await run(h, opts([user("hi")]));
     const errors = errorsOf(parts);
     expect(errors).toHaveLength(1);
-    const err = errors[0].error;
-    expect(APICallError.isInstance(err)).toBe(true);
+    const err = at(errors).error;
+    assertApiError(err);
     expect(err.statusCode).toBe(429);
     expect(err.isRetryable).toBe(false);
     expect(err.cause).toBeInstanceOf(AgyAcpError);
@@ -978,9 +1033,9 @@ describe("AgyAcpLanguageModel", () => {
     expect(JSON.parse(err.responseBody).error.code).toBe("rate_limit_exceeded");
     expect(err.message).toContain("RESOURCE_EXHAUSTED (code 429)");
     expect(err.message).toContain("agy already retried");
-    expect(parts.filter((p: any) => p.type === "text-delta")).toHaveLength(0);
-    expect(finishOf(parts)).toBeUndefined();
-    expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
+    expect(parts.filter((p) => p.type === "text-delta")).toHaveLength(0);
+    expect(maybeFinish(parts)).toBeUndefined();
+    expect((await savedRecord(h)).interrupted).toBe(true);
   });
 
   it.each([
@@ -995,17 +1050,17 @@ describe("AgyAcpLanguageModel", () => {
     const parts = await run(h, opts([user("hi")]));
     const errors = errorsOf(parts);
     expect(errors).toHaveLength(1);
-    const err = errors[0].error;
-    expect(APICallError.isInstance(err)).toBe(true);
+    const err = at(errors).error;
+    assertApiError(err);
     expect(err.statusCode).toBe(429);
     expect(err.isRetryable).toBe(false);
     expect(err.cause).toBeInstanceOf(AgyAcpError);
     expect(err.cause.code).toBe("rate_limited");
     expect(JSON.parse(err.responseBody).error.code).toBe("quota_exceeded");
     expect(err.message).toBe(expected);
-    expect(parts.filter((p: any) => p.type === "text-delta")).toHaveLength(0);
-    expect(finishOf(parts)).toBeUndefined();
-    expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
+    expect(parts.filter((p) => p.type === "text-delta")).toHaveLength(0);
+    expect(maybeFinish(parts)).toBeUndefined();
+    expect((await savedRecord(h)).interrupted).toBe(true);
   });
 
   it("attaches retry-after header and local reset time for quota warnings with ISO UTC timestamp", async () => {
@@ -1017,8 +1072,8 @@ describe("AgyAcpLanguageModel", () => {
     const parts = await run(h, opts([user("hi")]));
     const errors = errorsOf(parts);
     expect(errors).toHaveLength(1);
-    const err = errors[0].error;
-    expect(APICallError.isInstance(err)).toBe(true);
+    const err = at(errors).error;
+    assertApiError(err);
     expect(err.statusCode).toBe(429);
     expect(err.responseHeaders).toEqual({ "retry-after": "5400" });
     expect(err.message).toContain("(resets ");
@@ -1031,7 +1086,7 @@ describe("AgyAcpLanguageModel", () => {
     const hAuth = harness([INIT, { expect: "authenticate", error: { code: -32000, message: "Authentication required" } }]);
     const authParts = await run(hAuth, opts([user("hi")]));
     const authErr = errorsOf(authParts)[0]?.error;
-    expect(APICallError.isInstance(authErr)).toBe(true);
+    assertApiError(authErr);
     expect(authErr.statusCode).toBe(401);
     expect(authErr.isRetryable).toBe(false);
     expect(authErr.cause).toBeInstanceOf(AgyAcpError);
@@ -1045,7 +1100,7 @@ describe("AgyAcpLanguageModel", () => {
     ]);
     const promptParts = await run(hPrompt, opts([user("hi")]));
     const promptErr = errorsOf(promptParts)[0]?.error;
-    expect(APICallError.isInstance(promptErr)).toBe(true);
+    assertApiError(promptErr);
     expect(promptErr.statusCode).toBe(400);
     expect(promptErr.isRetryable).toBe(false);
     expect(promptErr.cause).toBeInstanceOf(AgyAcpError);
@@ -1055,13 +1110,13 @@ describe("AgyAcpLanguageModel", () => {
 
   it("plugin_install_failure_is_error", async () => {
     const h = harness([INIT, AUTH, NEW], {
-      deps: { ensurePlugin: vi.fn(async () => Promise.reject(new Error("install failed"))) },
+      deps: { ensurePlugin: vi.fn(() => Effect.fail(new Error("install failed"))) },
     });
     const parts = await run(h, opts([user("hi")]));
     const errors = errorsOf(parts);
     expect(errors).toHaveLength(1);
-    expect(errors[0].error.message).toContain("install failed");
-    expect(errors[0].error.code).toBe("plugin_install");
+    expect(at(errors).error.message).toContain("install failed");
+    expect(at(errors).error).toMatchObject({ code: "plugin_install" });
     expect(h.starts()).toHaveLength(0);
   });
 
@@ -1100,7 +1155,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(prompts).toHaveLength(2);
     expect(prompts[1]![0]).toContain("<conversation-checkpoint>");
     expect(prompts[1]![0]).toContain("again");
-    expect((await h.deps.store.get("ses-1"))!.interrupted).toBe(false);
+    expect((await savedRecord(h)).interrupted).toBe(false);
   });
 
   it("cancels parked turn instead of resolving pending MCP call when toolAborted is true", async () => {
@@ -1113,7 +1168,7 @@ describe("AgyAcpLanguageModel", () => {
           toolName: "read",
           output: { type: "text", value },
           providerOptions: { [AGY_ACP_PROVIDER_ID]: { toolError: true, toolAborted: true } },
-        } as any,
+        },
       ],
     });
 
@@ -1147,7 +1202,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h1.recv("session/cancel")).toHaveLength(1);
     expect(bridgeTexts(h1)).toEqual([CANCELLED_TEXT]);
     expect(finishOf(second1).finishReason.unified).toBe("stop");
-    expect(second1.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["ok"]);
+    expect(second1.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["ok"]);
     const prompts1 = promptTexts(h1);
     expect(prompts1).toHaveLength(2);
     expect(prompts1[1]).toHaveLength(1);
@@ -1189,7 +1244,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h2.recv("session/cancel")).toHaveLength(1);
     expect(bridgeTexts(h2)).toEqual([CANCELLED_TEXT]);
     expect(finishOf(second2).finishReason.unified).toBe("stop");
-    expect(second2.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["ok"]);
+    expect(second2.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["ok"]);
     const prompts2 = promptTexts(h2);
     expect(prompts2).toHaveLength(2);
     expect(prompts2[1]).toHaveLength(2);
@@ -1217,9 +1272,9 @@ describe("AgyAcpLanguageModel", () => {
       if (value.type === "text-delta") ac.abort(new Error("stop now"));
     }
     expect(errorsOf(parts)).toHaveLength(1);
-    expect(errorsOf(parts)[0].error.message).toBe("stop now");
+    expect(at(errorsOf(parts)).error.message).toBe("stop now");
     await waitFor(() => h.recv("session/cancel").length === 1);
-    expect((await h.deps.store.get("ses-1"))!.interrupted).toBe(true);
+    expect((await savedRecord(h)).interrupted).toBe(true);
   });
 
   it("errors immediately when the signal is already aborted", async () => {
@@ -1241,13 +1296,13 @@ describe("AgyAcpLanguageModel", () => {
     const parts = await run(h, opts([user("ls")], { tools: [READ_TOOL] }));
     const errors = errorsOf(parts);
     expect(errors).toHaveLength(1);
-    expect(errors[0].error.message).toContain("run_command");
+    expect(at(errors).error.message).toContain("run_command");
     expect(parts.some((p) => p.type === "tool-call")).toBe(false);
     await waitFor(() => h.recv("session/cancel").length === 1);
     await waitFor(() => permissionReplies(h).length === 1);
     expect(permissionReplies(h)).toEqual([{ outcome: "selected", optionId: "deny" }]);
     expect(h.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("run_command"));
-    expect((await h.deps.store.get("ses-1"))!.interrupted).toBe(true);
+    expect((await savedRecord(h)).interrupted).toBe(true);
   });
 
   it("cancels a stale read_file call and points the model at OpenCode read", async () => {
@@ -1260,8 +1315,8 @@ describe("AgyAcpLanguageModel", () => {
     const parts = await run(h, opts([user("read .env")], { tools: [READ_TOOL] }));
     const errors = errorsOf(parts);
     expect(errors).toHaveLength(1);
-    expect(errors[0].error.message).toContain("read_file");
-    expect(errors[0].error.message).toContain("use the OpenCode read tool through call_mcp_tool");
+    expect(at(errors).error.message).toContain("read_file");
+    expect(at(errors).error.message).toContain("use the OpenCode read tool through call_mcp_tool");
     expect(parts.some((p) => p.type === "tool-call")).toBe(false);
     await waitFor(() => h.recv("session/cancel").length === 1);
   });
@@ -1280,10 +1335,10 @@ describe("AgyAcpLanguageModel", () => {
     ]);
     const parts = await run(h, opts([user("search")], { tools: [READ_TOOL] }));
     expect(permissionReplies(h)).toEqual([{ outcome: "selected", optionId: "deny" }]);
-    const calls = parts.filter((p) => p.type === "tool-call") as any[];
+    const calls = parts.filter((p) => p.type === "tool-call");
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({ toolName: "lean-ctx_server/search", providerExecuted: true });
-    const result = parts.find((p) => p.type === "tool-result") as any;
+    const result = parts.find((p) => p.type === "tool-result");
     expect(result).toMatchObject({ toolCallId: "f1", isError: true });
     expect(finishOf(parts).finishReason.unified).toBe("stop");
     expect(h.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("call_mcp_tool"));
@@ -1311,10 +1366,10 @@ describe("AgyAcpLanguageModel", () => {
     const parts = await run(h, opts([user("go")]));
     const errors = errorsOf(parts);
     expect(errors).toHaveLength(1);
-    expect(errors[0].error.message).toContain("segfault");
-    expect(errors[0].error.code).toBe("crash");
+    expect(at(errors).error.message).toContain("segfault");
+    expect(at(errors).error).toMatchObject({ code: "crash" });
     expect(h.deps.pool.get("ses-1")).toBeUndefined();
-    expect((await h.deps.store.get("ses-1"))!.interrupted).toBe(true);
+    expect((await savedRecord(h)).interrupted).toBe(true);
 
     writeFileSync(
       path.join(h.dir, "scenario.json"),
@@ -1324,7 +1379,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(finishOf(second).finishReason.unified).toBe("stop");
     const starts = h.starts();
     expect(starts).toHaveLength(2);
-    expect(starts[0].env.AGY_ACP_BRIDGE_URL).not.toBe(starts[1].env.AGY_ACP_BRIDGE_URL);
+    expect(at(starts).env.AGY_ACP_BRIDGE_URL).not.toBe(at(starts, 1).env.AGY_ACP_BRIDGE_URL);
     const prompts = promptTexts(h);
     expect(prompts[1]![0]).toContain("<conversation-checkpoint>");
     expect(prompts[1]![1]).toBe("retry");
@@ -1352,7 +1407,7 @@ describe("AgyAcpLanguageModel", () => {
     ]);
     expect(finishOf(pa).finishReason.unified).toBe("tool-calls");
     expect(finishOf(pb).finishReason.unified).toBe("tool-calls");
-    expect(a.starts()[0].env.AGY_ACP_BRIDGE_URL).not.toBe(b.starts()[0].env.AGY_ACP_BRIDGE_URL);
+    expect(at(a.starts()).env.AGY_ACP_BRIDGE_URL).not.toBe(at(b.starts()).env.AGY_ACP_BRIDGE_URL);
     expect(promptTexts(a)).toEqual([["A asks"]]);
     expect(promptTexts(b)).toEqual([["B asks"]]);
 
@@ -1360,7 +1415,7 @@ describe("AgyAcpLanguageModel", () => {
       a,
       opts([user("A asks"), assistantCall("t1", { path: "a" }), toolResult("t1", "result A")], { tools: [READ_TOOL] }, "ses-A"),
     );
-    expect(resolvedA.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["from A"]);
+    expect(resolvedA.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["from A"]);
     expect(bridgeTexts(a)).toEqual(["result A"]);
     expect(bridgeTexts(b)).toEqual([]);
     expect(pool.get("ses-B")!.pending.size).toBe(1);
@@ -1369,20 +1424,20 @@ describe("AgyAcpLanguageModel", () => {
       b,
       opts([user("B asks"), assistantCall("t1", { path: "a" }), toolResult("t1", "result B")], { tools: [READ_TOOL] }, "ses-B"),
     );
-    expect(resolvedB.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["from B"]);
+    expect(resolvedB.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["from B"]);
     expect(bridgeTexts(b)).toEqual(["result B"]);
   });
 
   it("api_key_env", async () => {
     const h = harness([INIT, { expect: "authenticate", reply: {} }, NEW, PROMPT_OK], {
       env: { GOOGLE_API_KEY: "g" },
-      deps: { auth: async () => ({ method: "gemini-api-key", apiKey: "k", identity: "key:c1" }) },
+      deps: { auth: () => Effect.succeed({ method: "gemini-api-key", apiKey: "k", identity: "key:c1" }) },
     });
     await run(h, opts([user("hi")]));
-    const env = h.starts()[0].env;
+    const env = at(h.starts()).env;
     expect(env.GEMINI_API_KEY).toBe("set");
     expect(env.GOOGLE_API_KEY).toBe("unset");
-    expect(h.recv("authenticate")[0].message.params).toEqual({ methodId: "gemini-api-key" });
+    expect(paramsOf(h, "authenticate")).toEqual({ methodId: "gemini-api-key" });
   });
 
   it("selects the model and ignores a tier option", async () => {
@@ -1398,9 +1453,9 @@ describe("AgyAcpLanguageModel", () => {
       { modelId: "claude-sonnet-4-6", deps: { onModels } },
     );
     await run(h, opts([user("hi")], { providerOptions: { "google-agy-acp": { tier: "low" } } }));
-    expect(h.recv("session/set_model")[0].message.params).toEqual({ sessionId: "s1", modelId: "claude-sonnet-4-6" });
+    expect(paramsOf(h, "session/set_model")).toEqual({ sessionId: "s1", modelId: "claude-sonnet-4-6" });
     expect(h.recv("session/set_config_option")).toHaveLength(0);
-    expect(onModels).toHaveBeenCalledWith(MODELS);
+    expect(onModels).toHaveBeenCalledWith(MODELS, { method: "oauth-personal", identity: "none" });
   });
 
   it("no_session_header_uses_side_pool_without_bridge", async () => {
@@ -1408,7 +1463,7 @@ describe("AgyAcpLanguageModel", () => {
     const parts = await run(h, opts([system("Generate a title"), user("hello")], { tools: [READ_TOOL] }, ""));
     expect(errorsOf(parts)).toHaveLength(0);
     expect(finishOf(parts).finishReason.unified).toBe("stop");
-    const start = h.starts()[0];
+    const start = at(h.starts());
     expect(start.argv).toEqual([...AGY_SIDE_SPAWN_ARGS]);
     expect(start.env.AGY_ACP_BRIDGE_URL).toBe("unset");
     expect(start.env.AGY_ACP_BRIDGE_TOKEN).toBe("unset");
@@ -1421,7 +1476,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.recv("session/new")).toHaveLength(1);
     expect(h.recv("session/close")).toHaveLength(1);
     expect(existsSync(path.join(h.dir, "sessions.json"))).toBe(false);
-    const append = h.recv("session/new")[0].message.params._meta.antigravity.systemPrompt.append;
+    const append = paramsOf(h, "session/new")._meta.antigravity.systemPrompt.append;
     expect(append.startsWith("Generate a title\n\n")).toBe(true);
     expect(append).toContain(SIDE_CALL_SYSTEM_TEXT);
   });
@@ -1437,7 +1492,7 @@ describe("AgyAcpLanguageModel", () => {
     );
     expect(errorsOf(parts)).toHaveLength(0);
     expect(finishOf(parts).finishReason.unified).toBe("stop");
-    const start = h.starts()[0];
+    const start = at(h.starts());
     expect(start.argv).toEqual([...AGY_SIDE_SPAWN_ARGS]);
     expect(start.env.AGY_ACP_BRIDGE_URL).toBe("unset");
     expect(start.env.AGY_ACP_BRIDGE_TOKEN).toBe("unset");
@@ -1454,7 +1509,7 @@ describe("AgyAcpLanguageModel", () => {
   const textOf = (parts: LanguageModelV3StreamPart[]) =>
     parts
       .filter((p) => p.type === "text-delta")
-      .map((p: any) => p.delta)
+      .map((p) => p.delta)
       .join("");
 
   it("retries a side call once on the same warm process when agy answers with thinking only", async () => {
@@ -1492,8 +1547,8 @@ describe("AgyAcpLanguageModel", () => {
     const parts = await run(h, opts([system("Summarize"), user("hello")], SIDE("compaction")));
     const errors = errorsOf(parts);
     expect(errors).toHaveLength(1);
-    expect(errors[0].error.code).toBe("empty_reply");
-    expect(finishOf(parts)).toBeUndefined();
+    expect(at(errors).error).toMatchObject({ code: "empty_reply" });
+    expect(maybeFinish(parts)).toBeUndefined();
     expect(h.starts()).toHaveLength(1);
     expect(h.recv("session/new")).toHaveLength(2);
     expect(h.recv("session/close")).toHaveLength(2);
@@ -1504,10 +1559,10 @@ describe("AgyAcpLanguageModel", () => {
     const parts = await run(h, opts([user("hello")]));
     const errors = errorsOf(parts);
     expect(errors).toHaveLength(1);
-    expect(errors[0].error.code).toBe("empty_reply");
-    expect(finishOf(parts)).toBeUndefined();
+    expect(at(errors).error).toMatchObject({ code: "empty_reply" });
+    expect(maybeFinish(parts)).toBeUndefined();
     expect(h.starts()).toHaveLength(1);
-    expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
+    expect((await savedRecord(h)).interrupted).toBe(true);
   });
 
   const toolUpdate = (update: Record<string, unknown>) => ({
@@ -1532,11 +1587,11 @@ describe("AgyAcpLanguageModel", () => {
     expect(finishOf(parts).finishReason.unified).toBe("stop");
     const prompts = h.recv("session/prompt");
     expect(prompts).toHaveLength(2);
-    const nudge = JSON.stringify(prompts[1].message.params.prompt);
+    const nudge = JSON.stringify(at(prompts, 1).message.params.prompt);
     expect(nudge).toContain("list_resources");
     expect(nudge).toContain("use the OpenCode read tool through call_mcp_tool");
     expect(nudge).not.toContain("only works inside the workspace");
-    const results = parts.filter((p) => p.type === "tool-result") as any[];
+    const results = parts.filter((p) => p.type === "tool-result");
     expect(results.map((r) => r.toolCallId)).toEqual(["r1", "r2"]);
   });
 
@@ -1575,7 +1630,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(finishOf(second).finishReason.unified).toBe("stop");
     const prompts = h.recv("session/prompt");
     expect(prompts).toHaveLength(2);
-    expect(JSON.stringify(prompts[1].message.params.prompt)).toContain("OpenCode read tool");
+    expect(JSON.stringify(at(prompts, 1).message.params.prompt)).toContain("OpenCode read tool");
   });
 
   it("does not continue when agy answered after the failed call", async () => {
@@ -1607,9 +1662,9 @@ describe("AgyAcpLanguageModel", () => {
     );
     const errors = errorsOf(second);
     expect(errors).toHaveLength(1);
-    expect(errors[0].error.code).toBe("empty_reply");
-    expect(finishOf(second)).toBeUndefined();
-    expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
+    expect(at(errors).error).toMatchObject({ code: "empty_reply" });
+    expect(maybeFinish(second)).toBeUndefined();
+    expect((await savedRecord(h)).interrupted).toBe(true);
   });
 
   it("finishes cleanly without emitting tool calls when agy fails bridge calls before parking them and answers", async () => {
@@ -1660,7 +1715,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(live.turn).toBeUndefined();
     expect(live.pending.size).toBe(0);
     expect(live.callOrder).toEqual([]);
-    const record = await h.deps.store.get("ses-1");
+    const record = await savedRecord(h);
     expect(record?.interrupted).toBe(false);
     expect(record?.pendingTurn).toBeUndefined();
 
@@ -1720,7 +1775,7 @@ describe("AgyAcpLanguageModel", () => {
     const first = await run(h, opts(history, { tools: [READ_TOOL] }));
     expect(errorsOf(first)).toHaveLength(0);
     expect(finishOf(first).finishReason.unified).toBe("tool-calls");
-    expect((first.filter((p) => p.type === "tool-call") as any[]).map((p) => p.toolCallId)).toEqual(["t1"]);
+    expect(first.filter((p) => p.type === "tool-call").map((p) => p.toolCallId)).toEqual(["t1"]);
 
     const live = h.deps.pool.get("ses-1")!;
     expect(live.pending.has("t2")).toBe(false);
@@ -1765,7 +1820,7 @@ describe("AgyAcpLanguageModel", () => {
     await run(h, opts([user("warm")], { tools: [READ_TOOL] }));
     const live = h.deps.pool.get("ses-1")!;
 
-    const turn = live.startTurn([{ type: "text", text: "parallel" }]);
+    const turn = await Effect.runPromise(live.startTurn([{ type: "text", text: "parallel" }]));
     await waitFor(() => turn.pendingBridgeParts.size === 2);
 
     // Claim t2 before t1: t2 must wait behind t1 so OpenCode sees [t1, t2] in advertised order.
@@ -1778,7 +1833,7 @@ describe("AgyAcpLanguageModel", () => {
     ).toEqual(["t1", "t2"]);
 
     live.cancelTurn();
-    await Promise.all([c1, c2, turn.done]);
+    await Promise.all([c1, c2, Effect.runPromise(turn.done)]);
   });
 
   it("side-call thinking-only retry via doGenerate uses distinct part ids on the same warm process", async () => {
@@ -1805,7 +1860,7 @@ describe("AgyAcpLanguageModel", () => {
     const parts = await streamed;
     const startIds = parts
       .filter((p) => p.type === "reasoning-start" || p.type === "text-start")
-      .map((p: any) => p.id);
+      .map((p) => p.id);
 
     expect(startIds).toEqual(["reasoning-0", "r1-text-0"]);
     expect(res.content).toEqual([
@@ -1823,7 +1878,7 @@ describe("AgyAcpLanguageModel", () => {
     const gate = new Promise<void>((resolve) => {
       open = resolve;
     });
-    const ensurePlugin = vi.fn(() => gate);
+    const ensurePlugin = vi.fn((): Effect.Effect<string> => Effect.as(Effect.promise(() => gate), path.join(h.dir, "agy")));
     const h = harness([INIT, AUTH, NEW, PROMPT_OK, CLOSE], {
       deps: { ensurePlugin },
     });
@@ -1858,7 +1913,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(raced.kind).toBe("settled");
     if (raced.kind !== "settled") return;
     expect(errorsOf(raced.parts).map((e) => e.error.message)).toEqual(["abort startup"]);
-    expect(finishOf(raced.parts)).toBeUndefined();
+    expect(maybeFinish(raced.parts)).toBeUndefined();
 
     open();
     await waitFor(() => disposeSpy.mock.calls.length === 1);
@@ -1874,7 +1929,7 @@ describe("AgyAcpLanguageModel", () => {
     const gate = new Promise<void>((resolve) => {
       open = resolve;
     });
-    const ensurePlugin = vi.fn(() => gate);
+    const ensurePlugin = vi.fn((): Effect.Effect<string> => Effect.as(Effect.promise(() => gate), path.join(h.dir, "agy")));
     const h = harness([INIT, AUTH, NEW, PROMPT_OK, CLOSE], {
       deps: { ensurePlugin },
     });
@@ -1924,10 +1979,10 @@ describe("AgyAcpLanguageModel", () => {
     const authGate = new Promise<void>((resolve) => {
       resolveAuth = resolve;
     });
-    const auth = vi.fn(async () => {
+    const auth = vi.fn(() => Effect.promise(async () => {
       await authGate;
       return { method: "oauth-personal" as const, identity: "none" };
-    });
+    }));
     const h = harness([INIT, AUTH, NEW, PROMPT_OK, CLOSE], {
       deps: { auth },
     });
@@ -1938,7 +1993,7 @@ describe("AgyAcpLanguageModel", () => {
     resolveAuth();
     const parts = await pending;
     expect(errorsOf(parts).map((e) => e.error.message)).toEqual(["abort auth"]);
-    expect(finishOf(parts)).toBeUndefined();
+    expect(maybeFinish(parts)).toBeUndefined();
     expect(h.starts()).toHaveLength(0);
   });
 
@@ -1950,7 +2005,7 @@ describe("AgyAcpLanguageModel", () => {
     const h = harness([INIT, AUTH, NEW, THINK_ONLY, CLOSE], { deps: { log } });
     const parts = await run(h, opts([system("Generate a title"), user("hello")], { ...SIDE("title"), abortSignal: ac.signal }));
     expect(errorsOf(parts).map((e) => e.error.message)).toEqual(["stop retry"]);
-    expect(finishOf(parts)).toBeUndefined();
+    expect(maybeFinish(parts)).toBeUndefined();
     expect(h.starts()).toHaveLength(1);
     expect(h.recv("session/new")).toHaveLength(1);
     expect(h.recv("session/close")).toHaveLength(1);
@@ -1960,7 +2015,7 @@ describe("AgyAcpLanguageModel", () => {
     const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("## Objective")], reply: END }, CLOSE]);
     const parts = await run(h, opts([system("You are an explorer"), user("hello")], SIDE("compaction")));
     expect(errorsOf(parts)).toHaveLength(0);
-    const append = h.recv("session/new")[0].message.params._meta.antigravity.systemPrompt.append;
+    const append = paramsOf(h, "session/new")._meta.antigravity.systemPrompt.append;
     expect(append).toBe(`${COMPACTION_SYSTEM_TEXT}\n\n${SIDE_CALL_SYSTEM_TEXT}`);
     expect(append).not.toContain("You are an explorer");
   });
@@ -1968,7 +2023,7 @@ describe("AgyAcpLanguageModel", () => {
   it("keeps the caller system prompt and skips compaction text in title side calls", async () => {
     const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("T")], reply: END }, CLOSE]);
     await run(h, opts([system("Generate a title"), user("hello")], SIDE("title")));
-    const append = h.recv("session/new")[0].message.params._meta.antigravity.systemPrompt.append;
+    const append = paramsOf(h, "session/new")._meta.antigravity.systemPrompt.append;
     expect(append).not.toContain(COMPACTION_SYSTEM_TEXT);
     expect(append).toContain("Generate a title");
     expect(append).toContain(SIDE_CALL_SYSTEM_TEXT);
@@ -1991,14 +2046,17 @@ describe("AgyAcpLanguageModel", () => {
       ),
     );
     expect(errorsOf(parts)).toHaveLength(0);
-    const promptBlocks = h.recv("session/prompt")[0].message.params.prompt as Array<{ type: string; text: string }>;
-    const totalBytes = promptBlocks.reduce((sum, b, i) => sum + Buffer.byteLength(b.text, "utf8") + (i > 0 ? 2 : 0), 0);
+    const promptBlocks = paramsOf(h, "session/prompt").prompt;
+    const totalBytes = promptBlocks.reduce((sum, b, i) => {
+      if (typeof b.text !== "string") throw new Error("Expected text-only compaction blocks");
+      return sum + Buffer.byteLength(b.text, "utf8") + (i > 0 ? 2 : 0);
+    }, 0);
     expect(totalBytes).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
     expect(promptBlocks[promptBlocks.length - 1]).toEqual({ type: "text", text: template });
   });
 
   it("side calls never start a bridge or send bridge traffic even when tools are passed", async () => {
-    const startSpy = vi.spyOn(McpBridge, "start");
+    const startSpy = vi.spyOn(McpBridge, "acquire");
     extraCleanup.push(async () => startSpy.mockRestore());
     const h = harness([INIT, AUTH, NEW, { expect: "session/prompt", notify: [chunk("Title")], reply: END }, CLOSE], {
       env: { AGY_ACP_BRIDGE_URL: "http://127.0.0.1:9999/mcp", AGY_ACP_BRIDGE_TOKEN: "stale-tok" },
@@ -2013,9 +2071,9 @@ describe("AgyAcpLanguageModel", () => {
     expect(errorsOf(parts)).toHaveLength(0);
     expect(finishOf(parts).finishReason.unified).toBe("stop");
     expect(startSpy).not.toHaveBeenCalled();
-    expect(h.starts()[0].argv).toEqual([...AGY_SIDE_SPAWN_ARGS]);
-    expect(h.starts()[0].env.AGY_ACP_BRIDGE_URL).toBe("unset");
-    expect(h.starts()[0].env.AGY_ACP_BRIDGE_TOKEN).toBe("unset");
+    expect(at(h.starts()).argv).toEqual([...AGY_SIDE_SPAWN_ARGS]);
+    expect(at(h.starts()).env.AGY_ACP_BRIDGE_URL).toBe("unset");
+    expect(at(h.starts()).env.AGY_ACP_BRIDGE_TOKEN).toBe("unset");
     expect(h.bridge("tools/list")).toHaveLength(0);
     expect(h.bridge("tools/call")).toHaveLength(0);
     expect(h.deps.pool.get(SIDE_POOL_KEY)?.bridge).toBeUndefined();
@@ -2045,11 +2103,11 @@ describe("AgyAcpLanguageModel", () => {
     expect(textOf(second)).toBe("## Objective");
     expect(finishOf(second).finishReason.unified).toBe("stop");
     expect(h.starts()).toHaveLength(1);
-    expect(h.starts()[0].argv).toEqual([...AGY_SIDE_SPAWN_ARGS]);
+    expect(at(h.starts()).argv).toEqual([...AGY_SIDE_SPAWN_ARGS]);
     expect(h.recv("session/new")).toHaveLength(2);
     expect(h.recv("session/close")).toHaveLength(2);
     expect(h.recv("session/set_model")).toHaveLength(1);
-    expect(h.recv("session/set_model")[0].message.params).toEqual({ sessionId: "s2", modelId: "claude-sonnet-4-6" });
+    expect(paramsOf(h, "session/set_model")).toEqual({ sessionId: "s2", modelId: "claude-sonnet-4-6" });
     const appends = h.recv("session/new").map((e) => e.message.params._meta.antigravity.systemPrompt.append as string);
     expect(appends[0]).toContain("Generate a title");
     expect(appends[0]).not.toContain(COMPACTION_SYSTEM_TEXT);
@@ -2068,7 +2126,7 @@ describe("AgyAcpLanguageModel", () => {
           [INIT, AUTH, { expect: "session/new", reply: { ...NEW.reply, sessionId: "s2" } }, { expect: "session/prompt", notify: [chunk("Second", "agent_message_chunk", "s2")], reply: END }, CLOSE],
         ],
       },
-      { deps: { auth: async () => auth } },
+      { deps: { auth: () => Effect.succeed(auth) } },
     );
     const first = await run(h, opts([user("one")], SIDE("title")));
     expect(textOf(first)).toBe("First");
@@ -2080,8 +2138,8 @@ describe("AgyAcpLanguageModel", () => {
     expect(textOf(second)).toBe("Second");
     expect(h.starts()).toHaveLength(2);
     expect(firstWarm.dead).toBe(true);
-    expect(h.starts()[1].env.GEMINI_API_KEY).toBe("set");
-    expect(h.starts()[1].env.AGY_ACP_BRIDGE_URL).toBe("unset");
+    expect(at(h.starts(), 1).env.GEMINI_API_KEY).toBe("set");
+    expect(at(h.starts(), 1).env.AGY_ACP_BRIDGE_URL).toBe("unset");
   });
 
   it("respawns transparently when the warm side process dies between calls", async () => {
@@ -2153,7 +2211,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(textOf(await run(h3, opts([user("one")], SIDE("title"))))).toBe("One");
     const bounded = await run(h3, opts([user("two")], SIDE("title")));
     expect(errorsOf(bounded)).toHaveLength(1);
-    expect(errorsOf(bounded)[0].error.code).toBe("crash");
+    expect(at(errorsOf(bounded)).error).toMatchObject({ code: "crash" });
     expect(h3.starts()).toHaveLength(2);
   });
 
@@ -2181,8 +2239,8 @@ describe("AgyAcpLanguageModel", () => {
     const timedOut = await run(h, opts([user("stuck")], SIDE("title")));
     const errors = errorsOf(timedOut);
     expect(errors).toHaveLength(1);
-    expect(errors[0].error.message).toMatch(/session\/new timed out after 50ms/);
-    expect(finishOf(timedOut)).toBeUndefined();
+    expect(at(errors).error.message).toMatch(/session\/new timed out after 50ms/);
+    expect(maybeFinish(timedOut)).toBeUndefined();
     expect(h.starts()).toHaveLength(1);
     expect(h.deps.pool.get(SIDE_POOL_KEY)).toBeUndefined();
     expect(wedged.dead).toBe(true);
@@ -2209,15 +2267,15 @@ describe("AgyAcpLanguageModel", () => {
     });
     expect(textOf(await run(h, opts([user("one")], SIDE("title"))))).toBe("One");
     const warm = h.deps.pool.get(SIDE_POOL_KEY)!;
-    const stdin = (warm.proc as any).child.stdin;
+    const stdin = warm.proc["conn"]["output"];
     let deadAtEpipe: boolean | undefined;
     let closedAtEpipe: boolean | undefined;
-    vi.spyOn(stdin, "write").mockImplementationOnce((() => {
+    vi.spyOn(stdin, "write").mockImplementationOnce(() => {
       stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
       deadAtEpipe = warm.dead;
       closedAtEpipe = warm.proc.connectionClosed;
       return false;
-    }) as any);
+    });
 
     const second = await run(h, opts([user("two")], SIDE("title")));
     expect(deadAtEpipe).toBe(false);
@@ -2242,7 +2300,7 @@ describe("AgyAcpLanguageModel", () => {
           [INIT, AUTH, { expect: "session/new", reply: { ...NEW.reply, sessionId: "s2" } }, PROMPT_OK, CLOSE],
         ],
       },
-      { deps: { auth: async () => auth } },
+      { deps: { auth: () => Effect.succeed(auth) } },
     );
     expect(textOf(await run(h, opts([user("one")], SIDE("title"))))).toBe("First");
     const firstWarm = h.deps.pool.get(SIDE_POOL_KEY)!;
@@ -2467,7 +2525,7 @@ describe("AgyAcpLanguageModel", () => {
     });
     const failed = await run(h, opts([user("boom")], SIDE("title")));
     expect(errorsOf(failed)).toHaveLength(1);
-    expect(errorsOf(failed)[0].error.code).toBe("crash");
+    expect(at(errorsOf(failed)).error).toMatchObject({ code: "crash" });
     expect(h.deps.pool.get(SIDE_POOL_KEY)).toBeUndefined();
 
     const recovered = await run(h, opts([user("again")], SIDE("title")));
@@ -2501,7 +2559,7 @@ describe("AgyAcpLanguageModel", () => {
 
     // 2. Direct permissionHandler check: rejects even a valid tool-output read_file and falls back to cancelled when reject_once is absent.
     const warm = h.deps.pool.get(SIDE_POOL_KEY)!;
-    const handler = (warm.proc as any).permissionHandler as (req: any) => any;
+    const handler = warm.proc["permissionHandler"]!;
     vi.stubEnv("XDG_DATA_HOME", h.dir);
     extraCleanup.push(async () => {
       vi.unstubAllEnvs();
@@ -2549,7 +2607,7 @@ describe("AgyAcpLanguageModel", () => {
     live.pending.expect({ callId: "p1", toolName: "read", input: {} });
     const claimed = live.pending.claim("read", {});
 
-    await live.closeSession();
+    await Effect.runPromise(live.close());
     expect(live.dead).toBe(false);
     expect(live.agySessionId).toBeUndefined();
     expect(live.currentModelId).toBeUndefined();
@@ -2561,7 +2619,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.recv("session/close")).toHaveLength(1);
 
     // Calling closeSession again with no open session sends no extra session/close.
-    await live.closeSession();
+    await Effect.runPromise(live.close());
     expect(h.recv("session/close")).toHaveLength(1);
   });
 
@@ -2575,7 +2633,7 @@ describe("AgyAcpLanguageModel", () => {
     );
     expect(errorsOf(parts)).toHaveLength(0);
     expect(h.recv("session/close")).toHaveLength(0);
-    expect(existsSync(path.join(h.dir, "sessions.json"))).toBe(true);
+    expect((await savedRecord(h)).agySessionId).toBe("s1");
   });
 
   it("side call reports errors, closes the session, and keeps the warm process reusable", async () => {
@@ -2590,7 +2648,7 @@ describe("AgyAcpLanguageModel", () => {
       CLOSE,
     ]);
     const parts = await run(h, opts([user("hello")], {}, ""));
-    expect(errorsOf(parts)[0].error.message).toBe("boom");
+    expect(at(errorsOf(parts)).error.message).toBe("boom");
     await waitFor(() => h.recv("session/close").length === 1);
     expect(h.deps.pool.get(SIDE_POOL_KEY)?.dead).toBe(false);
 
@@ -2614,14 +2672,14 @@ describe("AgyAcpLanguageModel", () => {
     const parts = await run(h, opts([user("hi")]));
     const errors = errorsOf(parts);
     expect(errors).toHaveLength(1);
-    const err = errors[0].error;
-    expect(APICallError.isInstance(err)).toBe(true);
+    const err = at(errors).error;
+    assertApiError(err);
     expect(err.statusCode).toBe(403);
     expect(err.isRetryable).toBe(false);
     expect(err.message).toBe(TOS_DISABLED_TEXT);
     expect(err.cause).toBeInstanceOf(AgyAcpError);
     expect(err.cause.code).toBe("tos_disabled");
-    expect((await h.deps.store.get("ses-1"))!.interrupted).toBe(true);
+    expect((await savedRecord(h)).interrupted).toBe(true);
     expect(h.deps.pool.get("ses-1")).toBeDefined();
   });
 
@@ -2649,7 +2707,7 @@ describe("AgyAcpLanguageModel", () => {
 
   it("doGenerate throws the stream error", async () => {
     const h = harness([INIT, AUTH, NEW], {
-      deps: { ensurePlugin: vi.fn(async () => Promise.reject(new Error("install failed"))) },
+      deps: { ensurePlugin: vi.fn(() => Effect.fail(new Error("install failed"))) },
     });
     await expect(h.model.doGenerate(opts([user("hi")]))).rejects.toThrow("install failed");
   });
@@ -2668,11 +2726,12 @@ describe("AgyAcpLanguageModel", () => {
         stopSequences: ["x"],
         maxOutputTokens: 10,
         responseFormat: { type: "json" },
-        tools: [{ type: "provider", id: "google.search", name: "search", args: {} } as any],
+        tools: [{ type: "provider", id: "google.search", name: "search", args: {} }],
       }),
     );
-    const start = parts[0] as any;
-    expect(start.warnings.map((w: any) => w.feature)).toEqual([
+    const start = parts[0];
+    if (start?.type !== "stream-start") throw new Error("Expected a stream-start part");
+    expect(start.warnings.map((w) => "feature" in w ? w.feature : undefined)).toEqual([
       "maxOutputTokens",
       "temperature",
       "stopSequences",
@@ -2684,8 +2743,8 @@ describe("AgyAcpLanguageModel", () => {
       "responseFormat",
       "provider-defined tool search",
     ]);
-    expect(start.warnings.every((w: any) => w.type === "unsupported")).toBe(true);
-    const promptParams = h.recv("session/prompt")[0].message.params;
+    expect(start.warnings.every((w) => w.type === "unsupported")).toBe(true);
+    const promptParams = paramsOf(h, "session/prompt");
     expect(JSON.stringify(promptParams)).not.toContain("temperature");
   });
 
@@ -2704,8 +2763,8 @@ describe("AgyAcpLanguageModel", () => {
     const h = harness([INIT, AUTH, NEW, PROMPT_OK]);
     const history = [user("hi")];
     await run(h, opts(history));
-    const record = (await h.deps.store.get("ses-1"))!;
-    await h.deps.store.set("ses-1", { ...record, interrupted: true });
+    const record = await savedRecord(h);
+    await Effect.runPromise(h.deps.store.set("ses-1", { ...record, interrupted: true }));
     const parts = await run(h, opts(history));
     expect(finishOf(parts).finishReason.unified).toBe("stop");
     expect(h.recv("session/prompt")).toHaveLength(1);
@@ -2723,7 +2782,7 @@ describe("AgyAcpLanguageModel", () => {
     const prompts = promptTexts(h);
     expect(prompts[1]![0]).toContain("<conversation-checkpoint>");
     expect(prompts[1]![1]).toBe("more");
-    expect((await h.deps.store.get("ses-1"))!.agySessionId).toBe("s2");
+    expect((await savedRecord(h)).agySessionId).toBe("s2");
   });
 
   it("finishes parked tool turn before respawning when system prompt or tools change mid-turn", async () => {
@@ -2774,7 +2833,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h1.starts()).toHaveLength(1);
     expect(bridgeTexts(h1)).toEqual(["file A"]);
     expect(finishOf(p2).finishReason.unified).toBe("stop");
-    expect(p2.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["done-1"]);
+    expect(p2.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["done-1"]);
 
     // Next turn after settle spawns a fresh process with the updated fingerprint.
     const p3 = await run(
@@ -2793,9 +2852,9 @@ describe("AgyAcpLanguageModel", () => {
     );
     expect(disposeSpy1).toHaveBeenCalledTimes(1);
     expect(h1.starts()).toHaveLength(2);
-    expect(h1.recv("session/new")[1].message.params._meta.antigravity.systemPrompt.append).toContain("sys-v2");
-    expect(p3.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["done-2"]);
-    expect((await h1.deps.store.get("ses-1"))!.agySessionId).toBe("s2");
+    expect(paramsOf(h1, "session/new", 1)._meta.antigravity.systemPrompt.append).toContain("sys-v2");
+    expect(p3.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["done-2"]);
+    expect((await savedRecord(h1)).agySessionId).toBe("s2");
 
     // Subcase 2: offered tool removed mid-parked-turn; agy invoking the removed tool gets TOOL_REMOVED_TEXT immediately,
     // and the next turn after settle spawns a fresh process with updated tools.
@@ -2836,7 +2895,7 @@ describe("AgyAcpLanguageModel", () => {
         tools: [READ_TOOL],
       }),
     );
-    await live2.turn?.done;
+    if (live2.turn) await Effect.runPromise(live2.turn.done);
     expect(disposeSpy2).not.toHaveBeenCalled();
     expect(h2.starts()).toHaveLength(1);
     expect(bridgeTexts(h2)).toEqual(["file A", TOOL_REMOVED_TEXT]);
@@ -2876,7 +2935,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(disposeSpy3).not.toHaveBeenCalled();
     expect(h3.starts()).toHaveLength(1);
     expect(finishOf(s2).finishReason.unified).toBe("stop");
-    expect(s2.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["finished"]);
+    expect(s2.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["finished"]);
 
     const s3 = await run(
       h3,
@@ -2893,8 +2952,8 @@ describe("AgyAcpLanguageModel", () => {
     );
     expect(disposeSpy3).toHaveBeenCalledTimes(1);
     expect(h3.starts()).toHaveLength(2);
-    expect(h3.recv("session/new")[1].message.params._meta.antigravity.systemPrompt.append).not.toContain("Write a file");
-    expect(s3.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["fresh"]);
+    expect(paramsOf(h3, "session/new", 1)._meta.antigravity.systemPrompt.append).not.toContain("Write a file");
+    expect(s3.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["fresh"]);
   });
 
   it("stops parked turn immediately when step offers zero tools even if parked", async () => {
@@ -2934,7 +2993,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(disposeSpy).toHaveBeenCalledTimes(1);
     expect(h.starts()).toHaveLength(2);
     expect(finishOf(second).finishReason.unified).toBe("stop");
-    expect(second.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["no-tools-reply"]);
+    expect(second.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["no-tools-reply"]);
     expect(promptTexts(h)[1]![0]).toContain("file A");
   });
 
@@ -2949,12 +3008,12 @@ describe("AgyAcpLanguageModel", () => {
     );
     expect(errorsOf(parts)).toHaveLength(0);
     expect(finishOf(parts).finishReason.unified).toBe("stop");
-    const append = h.recv("session/new")[0].message.params._meta.antigravity.systemPrompt.append;
+    const append = paramsOf(h, "session/new")._meta.antigravity.systemPrompt.append;
     expect(append).toBe("You are helpful");
     expect(append).not.toContain("Available tools");
     const lists = h.bridge("tools/list");
     expect(lists).toHaveLength(1);
-    expect(lists[0].response.result.tools).toEqual([]);
+    expect(at(lists).response.result.tools).toEqual([]);
   });
 
   it("stops parked turn immediately when toolChoice.type is none", async () => {
@@ -2997,10 +3056,10 @@ describe("AgyAcpLanguageModel", () => {
     expect(disposeSpy).toHaveBeenCalledTimes(1);
     expect(h.starts()).toHaveLength(2);
     expect(finishOf(second).finishReason.unified).toBe("stop");
-    expect(second.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["wrap-up-reply"]);
+    expect(second.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["wrap-up-reply"]);
     const lists = h.bridge("tools/list");
     expect(lists).toHaveLength(2);
-    expect(lists[1].response.result.tools).toEqual([]);
+    expect(at(lists, 1).response.result.tools).toEqual([]);
   });
 
   it("does not defer restart when auth or cwd changes mid-turn", async () => {
@@ -3030,7 +3089,7 @@ describe("AgyAcpLanguageModel", () => {
           ],
         ],
       },
-      { deps: { auth: async () => currentAuth } },
+      { deps: { auth: () => Effect.succeed(currentAuth) } },
     );
 
     const a1 = await run(hAuth, opts([user("read a")], { tools: [READ_TOOL] }));
@@ -3046,7 +3105,7 @@ describe("AgyAcpLanguageModel", () => {
     );
     expect(disposeAuth).toHaveBeenCalledTimes(1);
     expect(hAuth.starts()).toHaveLength(2);
-    expect(a2.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["new-auth"]);
+    expect(a2.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["new-auth"]);
 
     // Subcase 2: cwd changes mid-turn.
     const dir1 = mkdtempSync(path.join(os.tmpdir(), "agy-cwd-1-"));
@@ -3074,7 +3133,7 @@ describe("AgyAcpLanguageModel", () => {
           ],
         ],
       },
-      { deps: { resolveCwd: () => currentCwd } },
+      { deps: { resolveCwd: () => Effect.succeed(currentCwd) } },
     );
 
     const c1 = await run(hCwd, opts([user("read a")], { tools: [READ_TOOL] }));
@@ -3090,8 +3149,8 @@ describe("AgyAcpLanguageModel", () => {
     );
     expect(disposeCwd).toHaveBeenCalledTimes(1);
     expect(hCwd.starts()).toHaveLength(2);
-    expect(hCwd.starts()[1].cwd).toBe(realpathSync(dir2));
-    expect(c2.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["new-cwd"]);
+    expect(at(hCwd.starts(), 1).cwd).toBe(realpathSync(dir2));
+    expect(c2.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["new-cwd"]);
   });
 
   it("does not defer restart when toolAborted is true alongside a fingerprint change", async () => {
@@ -3133,7 +3192,7 @@ describe("AgyAcpLanguageModel", () => {
           toolName: "read",
           output: { type: "text", value: "Tool execution aborted" },
           providerOptions: { [AGY_ACP_PROVIDER_ID]: { toolError: true, toolAborted: true } },
-        } as any,
+        },
       ],
     };
     const second = await run(
@@ -3144,7 +3203,7 @@ describe("AgyAcpLanguageModel", () => {
     );
     expect(disposeSpy).toHaveBeenCalledTimes(1);
     expect(h.starts()).toHaveLength(2);
-    expect(second.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["after-abort-respawn"]);
+    expect(second.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["after-abort-respawn"]);
   });
 
   it("restores activeTools when fingerprint reverts to the pooled process after a deferred turn", async () => {
@@ -3208,7 +3267,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.starts()).toHaveLength(1);
     expect(bridgeTexts(h)).toEqual(["file A", "wrote B"]);
     expect(finishOf(step4).finishReason.unified).toBe("stop");
-    expect(step4.filter((p) => p.type === "text-delta").map((p: any) => p.delta)).toEqual(["done-2"]);
+    expect(step4.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["done-2"]);
   });
 
   it("sets live.busy while driving both normal and deferred parked-turn paths and guards abort before mutating parked", async () => {
@@ -3225,6 +3284,12 @@ describe("AgyAcpLanguageModel", () => {
       },
     ]);
 
+    // Memory storage can commit synchronously, before the reader runs. Hold each
+    // commit until we observe the stream part so both busy checks are in-flight.
+    const commit = Latch.makeUnsafe();
+    const save = h.deps.store.set.bind(h.deps.store);
+    h.deps.store.set = (id, record) => Effect.andThen(commit.await, save(id, record));
+
     // Step 1: stream until tool-calls pause; observe busy === true while streaming, false once parked.
     const { stream } = await h.model.doStream(opts([system("SYS-1"), user("read a")], { tools: [READ_TOOL] }));
     const reader = stream.getReader();
@@ -3236,6 +3301,7 @@ describe("AgyAcpLanguageModel", () => {
       step1.push(value);
       if (value.type === "tool-call") {
         sawBusyDuringStream = h.deps.pool.get("ses-1")?.busy === true;
+        commit.openUnsafe();
       }
     }
     expect(sawBusyDuringStream).toBe(true);
@@ -3248,11 +3314,7 @@ describe("AgyAcpLanguageModel", () => {
     const ac = new AbortController();
     const origAuth = h.deps.auth;
     const setActiveSpy = vi.spyOn(live.bridge!, "setActiveTools");
-    h.deps.auth = async () => {
-      const a = await origAuth();
-      ac.abort(new Error("aborted before parked"));
-      return a;
-    };
+    h.deps.auth = () => Effect.tap(origAuth(), () => Effect.sync(() => ac.abort(new Error("aborted before parked"))));
     const abortedParts = await run(
       h,
       opts([system("SYS-2"), user("read a"), assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], {
@@ -3267,6 +3329,7 @@ describe("AgyAcpLanguageModel", () => {
     h.deps.auth = origAuth;
 
     // Step 3: resume deferred parked-turn path cleanly; observe busy === true while driving and false once settled.
+    commit.closeUnsafe();
     const step3Stream = (
       await h.model.doStream(
         opts([system("SYS-2"), user("read a"), assistantCall("t1", { path: "a" }), toolResult("t1", "file A")], {
@@ -3283,6 +3346,7 @@ describe("AgyAcpLanguageModel", () => {
       step3.push(value);
       if (value.type === "text-delta") {
         sawBusyDuringDeferred = live.busy === true;
+        commit.openUnsafe();
       }
     }
     expect(sawBusyDuringDeferred).toBe(true);
@@ -3303,9 +3367,9 @@ describe("AgyAcpLanguageModel", () => {
     await run(h, opts([user("first")]));
     await run(h, opts([user("edited"), { role: "assistant", content: [{ type: "text", text: "x" }] }, user("next")]));
     expect(h.starts()).toHaveLength(1);
-    expect(h.recv("session/close")[0].message.params).toEqual({ sessionId: "s1" });
-    expect(h.recv("session/prompt")[1].message.params.sessionId).toBe("s2");
-    expect((await h.deps.store.get("ses-1"))!.agySessionId).toBe("s2");
+    expect(paramsOf(h, "session/close")).toEqual({ sessionId: "s1" });
+    expect(paramsOf(h, "session/prompt", 1).sessionId).toBe("s2");
+    expect((await savedRecord(h)).agySessionId).toBe("s2");
   });
 
   it("openSession clears stale toolCalls, callOrder, pending calls, and late results", async () => {
@@ -3339,7 +3403,7 @@ describe("AgyAcpLanguageModel", () => {
     live.pending.abandon("read", { path: "l" });
     live.pending.resolve("stale-late", { text: "stale late", isError: false });
 
-    await live.openSession();
+    await Effect.runPromise(live.open());
 
     expect(live.callOrder).toEqual([]);
     expect(live.takeDeferredBlocks()).toEqual([]);
@@ -3351,8 +3415,8 @@ describe("AgyAcpLanguageModel", () => {
     expect(live.pending.size).toBe(0);
     expect(live.pending.takeLateResults()).toEqual([]);
 
-    const turn = live.startTurn([{ type: "text", text: "fresh" }]);
-    await turn.done;
+    const turn = await Effect.runPromise(live.startTurn([{ type: "text", text: "fresh" }]));
+    await Effect.runPromise(turn.done);
     await waitFor(() => permissionReplies(h).length === 2);
     expect(h.deps.log).toHaveBeenCalledWith("warn", "agy-acp: rejected agy tool (unknown) (call t1)");
   });
@@ -3373,14 +3437,14 @@ describe("AgyAcpLanguageModel", () => {
     expect(live.currentModelId).toBe("m1");
     expect(live.record).toBeDefined();
 
-    await expect(live.openSession()).rejects.toThrow("newSession failed");
+    await expect(Effect.runPromise(live.open())).rejects.toThrow("newSession failed");
     expect(h.recv("session/close")).toHaveLength(1);
     expect(live.agySessionId).toBeUndefined();
     expect(live.currentModelId).toBeUndefined();
     expect(live.record).toBeUndefined();
     expect(live.resumed).toBe(false);
 
-    await live.ensureModel("claude-sonnet-4-6");
+    await Effect.runPromise(live.selectModel("claude-sonnet-4-6"));
     expect(live.config.session.modelId).toBe("claude-sonnet-4-6");
     expect(live.currentModelId).toBeUndefined();
     expect(h.recv("session/set_model")).toHaveLength(0);
@@ -3398,10 +3462,10 @@ describe("AgyAcpLanguageModel", () => {
     await live.proc.dispose();
     await run(h, opts([...history, { role: "assistant", content: [{ type: "text", text: "a" }] }, user("again")]));
     expect(h.starts()).toHaveLength(2);
-    expect(h.recv("session/resume")[0].message.params.sessionId).toBe("s1");
+    expect(paramsOf(h, "session/resume").sessionId).toBe("s1");
     expect(h.recv("session/new")).toHaveLength(1);
     expect(promptTexts(h)[1]).toEqual(["again"]);
-    expect((await h.deps.store.get("ses-1"))!.agySessionId).toBe("s1");
+    expect((await savedRecord(h)).agySessionId).toBe("s1");
   });
 
   it("opens a new session and replays history when resume fails", async () => {
@@ -3423,7 +3487,7 @@ describe("AgyAcpLanguageModel", () => {
     await run(h, opts([...history, { role: "assistant", content: [{ type: "text", text: "a" }] }, user("again")]));
     expect(h.starts()).toHaveLength(2);
     expect(promptTexts(h)[1]![0]).toContain("<conversation-checkpoint>");
-    expect((await h.deps.store.get("ses-1"))!.agySessionId).toBe("s2");
+    expect((await savedRecord(h)).agySessionId).toBe("s2");
   });
 
   it("idle_kill_closes_bridge_and_frees_slot", async () => {
@@ -3433,14 +3497,13 @@ describe("AgyAcpLanguageModel", () => {
     });
     await run(h, opts([user("hi")], { tools: [READ_TOOL] }));
     const live = h.deps.pool.get("ses-1")!;
-    const close = vi.spyOn(live.bridge!, "close");
     live.pending.expect({ callId: "x", toolName: "read", input: { path: "a" } });
     const claimed = live.pending.claim("read", { path: "a" });
     await live.proc.exited;
     expect(await claimed).toEqual({ text: CANCELLED_TEXT, isError: true });
-    await waitFor(() => close.mock.calls.length > 0);
-    await close.mock.results[0]!.value;
-    await expect(fetch(live.bridge!.url, { method: "POST" })).rejects.toThrow();
+    await vi.waitFor(async () => {
+      await expect(fetch(live.bridge!.url, { method: "POST" })).rejects.toThrow();
+    });
     expect(live.dead).toBe(true);
     await waitFor(() => h.deps.pool.get("ses-1") === undefined);
     const late = vi.fn();
@@ -3505,10 +3568,10 @@ describe("AgyAcpLanguageModel", () => {
     expect(textOf(second)).toBe("read donesteered reply");
     const startIds = second
       .filter((p) => p.type === "text-start" || p.type === "reasoning-start")
-      .map((p: any) => p.id);
+      .map((p) => p.id);
     expect(startIds).toEqual(["reasoning-0", "text-1", "t1-reasoning-0", "t1-text-1"]);
-    expect((await h.deps.store.get("ses-1"))).toMatchObject({ interrupted: false });
-    expect((await h.deps.store.get("ses-1"))!.messageHashes).toHaveLength(4);
+    expect(await savedRecord(h)).toMatchObject({ interrupted: false });
+    expect((await savedRecord(h)).messageHashes).toHaveLength(4);
   });
 
   it("defers [tool, user] steering when the resumed turn emits a second tool call before settling", async () => {
@@ -3553,7 +3616,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(bridgeTexts(h)).toEqual(["file A", "file B"]);
     expect(promptTexts(h)).toEqual([["read a"], ["focus on b"]]);
     expect(textOf(third)).toBe("both donesteered after both");
-    const startIds = third.filter((p) => p.type === "text-start").map((p: any) => p.id);
+    const startIds = third.filter((p) => p.type === "text-start").map((p) => p.id);
     expect(startIds).toEqual(["text-0", "t1-text-0"]);
   });
 
@@ -3591,7 +3654,7 @@ describe("AgyAcpLanguageModel", () => {
     const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
     expect(errorsOf(second)).toEqual([]);
     expect(finishOf(second).finishReason.unified).toBe("tool-calls");
-    expect(second.filter((p) => p.type === "text-start").map((p: any) => p.id)).toEqual(["text-0"]);
+    expect(second.filter((p) => p.type === "text-start").map((p) => p.id)).toEqual(["text-0"]);
     await waitFor(() => claims(live.pending) >= 2);
 
     const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "B"), user("steer 2")];
@@ -3602,7 +3665,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(bridgeTexts(h)).toEqual(["A", "B"]);
     expect(promptTexts(h)).toEqual([["start"], ["steer 1"], ["steer 2"]]);
     expect(textOf(third)).toBe("after t2final");
-    const startIds = third.filter((p) => p.type === "text-start").map((p: any) => p.id);
+    const startIds = third.filter((p) => p.type === "text-start").map((p) => p.id);
     expect(startIds).toEqual(["t1-text-0", "t2-text-0"]);
   });
 
@@ -3645,7 +3708,7 @@ describe("AgyAcpLanguageModel", () => {
     const h3 = [...h2, assistantCall("t2", { path: "b" }), toolResult("t2", "file B"), user("steer 2")];
     const third = await run(h, opts(h3, { tools: [READ_TOOL] }));
     expect(errorsOf(third)).toHaveLength(1);
-    expect(errorsOf(third)[0].error.message).toContain("run_command");
+    expect(at(errorsOf(third)).error.message).toContain("run_command");
 
     // Call 4 recovers via catch-up: "steer 1" is prepended in order ahead of the catch-up checkpoint.
     const h4 = [...h3, user("recover")];
@@ -3696,7 +3759,7 @@ describe("AgyAcpLanguageModel", () => {
     const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer lost on violation")];
     const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
     expect(errorsOf(second)).toHaveLength(1);
-    expect(errorsOf(second)[0].error.message).toContain("run_command");
+    expect(at(errorsOf(second)).error.message).toContain("run_command");
     expect(live.takeDeferredBlocks()).toEqual([]);
   });
 
@@ -3788,8 +3851,8 @@ describe("AgyAcpLanguageModel", () => {
     const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("steer 1")];
     const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
     expect(finishOf(second).finishReason.unified).toBe("tool-calls");
-    expect((await h.deps.store.get("ses-1"))?.pendingTurn).toBe(true);
-    expect((await h.deps.store.get("ses-1"))?.deliveredCount).toBe(3);
+    expect((await savedRecord(h)).pendingTurn).toBe(true);
+    expect((await savedRecord(h)).deliveredCount).toBe(3);
 
     // Process dies while paused on tool-calls (pendingTurn: true) with deferred steering:
     // resumes s1 to preserve prompt cache and replays catch-up from the deferred steering onward.
@@ -3801,7 +3864,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(finishOf(third).finishReason.unified).toBe("stop");
     expect(h.starts()).toHaveLength(2);
     expect(h.recv("session/resume")).toHaveLength(1);
-    expect(h.recv("session/resume")[0].message.params.sessionId).toBe("s1");
+    expect(paramsOf(h, "session/resume").sessionId).toBe("s1");
     expect(h.recv("session/new")).toHaveLength(1);
     const replay = promptTexts(h)[1]!;
     expect(replay).toHaveLength(1);
@@ -3810,7 +3873,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(replay[0]).toContain("file B");
     expect(replay[0]).not.toContain("read a");
     expect(replay[0]).not.toContain("file A");
-    const finalRecord = await h.deps.store.get("ses-1");
+    const finalRecord = await savedRecord(h);
     expect(finalRecord?.agySessionId).toBe("s1");
     expect(finalRecord?.interrupted).toBe(false);
     expect(finalRecord?.pendingTurn).toBeUndefined();
@@ -3854,7 +3917,7 @@ describe("AgyAcpLanguageModel", () => {
       if (value.type === "text-delta") ac.abort(new Error("stop"));
     }
     expect(errorsOf(aborted)).toHaveLength(1);
-    expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(true);
+    expect((await savedRecord(h)).interrupted).toBe(true);
     await h.deps.pool.get("ses-1")!.proc.dispose();
 
     const h3 = [
@@ -3867,35 +3930,26 @@ describe("AgyAcpLanguageModel", () => {
     expect(finishOf(third).finishReason.unified).toBe("stop");
     expect(textOf(third)).toBe("recovered");
     expect(h.recv("session/resume")).toHaveLength(1);
-    expect(h.recv("session/resume")[0].message.params.sessionId).toBe("s1");
+    expect(paramsOf(h, "session/resume").sessionId).toBe("s1");
     expect(h.recv("session/new")).toHaveLength(1);
     const catchUp = promptTexts(h)[2]!;
     expect(catchUp).toHaveLength(1);
     expect(catchUp[0]).toContain("<conversation-checkpoint>");
     expect(catchUp[0]).toContain("follow up after interrupt");
     expect(catchUp[0]).not.toContain("remember alpha");
-    expect((await h.deps.store.get("ses-1"))?.interrupted).toBe(false);
+    expect((await savedRecord(h)).interrupted).toBe(false);
   });
 
-  it("does not resume an interrupted session when the user edits the aborted turn", async () => {
-    const h = harness({
-      runs: [
-        [
-          INIT,
-          AUTH,
-          NEW,
-          PROMPT_OK,
-          { expect: "session/prompt", notify: [chunk("partial")], delayMs: 0, reply: undefined },
-          { expect: "session/cancel", reply: undefined },
-        ],
-        [
-          INIT,
-          AUTH,
-          { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
-          { expect: "session/prompt", notify: [chunk("fresh C", "agent_message_chunk", "s2")], reply: END },
-        ],
-      ],
-    });
+  it.each(["restart", "warm"])("does not resume an interrupted session when the user edits the aborted turn (%s)", async (mode) => {
+    const first = [
+      INIT, AUTH, NEW, PROMPT_OK,
+      { expect: "session/prompt", notify: [chunk("partial")], waitCancel: true, reply: { stopReason: "cancelled" } },
+    ];
+    const fresh = [
+      { ...NEW, reply: { ...NEW.reply, sessionId: "s2" } },
+      { expect: "session/prompt", notify: [chunk("fresh C", "agent_message_chunk", "s2")], reply: END },
+    ];
+    const h = harness(mode === "warm" ? [...first, CLOSE, ...fresh] : { runs: [first, [INIT, AUTH, ...fresh]] });
     const h1 = [user("remember alpha")];
     await run(h, opts(h1));
     const h2 = [
@@ -3911,7 +3965,7 @@ describe("AgyAcpLanguageModel", () => {
       if (done) break;
       if (value.type === "text-delta") ac.abort(new Error("stop"));
     }
-    await h.deps.pool.get("ses-1")!.proc.dispose();
+    if (mode === "restart") await h.deps.pool.get("ses-1")!.proc.dispose();
 
     // User replaces aborted turn B with C: must open a new session instead of resuming s1 (which saw B).
     const hEdited = [
@@ -3923,13 +3977,14 @@ describe("AgyAcpLanguageModel", () => {
     expect(errorsOf(third)).toEqual([]);
     expect(finishOf(third).finishReason.unified).toBe("stop");
     expect(textOf(third)).toBe("fresh C");
+    expect(h.starts()).toHaveLength(mode === "warm" ? 1 : 2);
     expect(h.recv("session/resume")).toHaveLength(0);
     expect(h.recv("session/new")).toHaveLength(2);
     const replay = promptTexts(h)[2]!;
     expect(replay[0]).toContain("remember alpha");
     expect(replay.join("\n")).toContain("replacement C");
     expect(replay.join("\n")).not.toContain("discarded B");
-    expect((await h.deps.store.get("ses-1"))?.agySessionId).toBe("s2");
+    expect((await savedRecord(h)).agySessionId).toBe("s2");
   });
 
   it("still recovers pendingTurn after aborting during a delayed session/resume", async () => {
@@ -3955,7 +4010,7 @@ describe("AgyAcpLanguageModel", () => {
     });
     const h1 = [user("read a")];
     await run(h, opts(h1, { tools: [READ_TOOL] }));
-    expect((await h.deps.store.get("ses-1"))?.pendingTurn).toBe(true);
+    expect((await savedRecord(h)).pendingTurn).toBe(true);
     await h.deps.pool.get("ses-1")!.proc.dispose();
 
     const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A")];
@@ -3999,10 +4054,10 @@ describe("AgyAcpLanguageModel", () => {
     });
     const h1 = [user("read a")];
     await run(h, opts(h1, { tools: [READ_TOOL] }));
-    const saved = (await h.deps.store.get("ses-1"))!;
+    const saved = await savedRecord(h);
     // Seed a pre-upgrade pendingTurn record without deliveredCount.
     const { deliveredCount: _drop, ...legacy } = saved;
-    await h.deps.store.set("ses-1", legacy);
+    await Effect.runPromise(h.deps.store.set("ses-1", legacy));
     await h.deps.pool.get("ses-1")!.proc.dispose();
 
     const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A")];
@@ -4103,7 +4158,7 @@ describe("AgyAcpLanguageModel", () => {
       if (done) break;
       if (value.type === "text-delta") ac.abort(new Error("stop"));
     }
-    const afterAbort = await h.deps.store.get("ses-1");
+    const afterAbort = await savedRecord(h);
     expect(afterAbort?.interrupted).toBe(true);
     expect(afterAbort?.messageHashes).toHaveLength(1);
     await h.deps.pool.get("ses-1")!.proc.dispose();
@@ -4140,7 +4195,7 @@ describe("AgyAcpLanguageModel", () => {
     });
     const h1 = [user("read a")];
     await run(h, opts(h1, { tools: [READ_TOOL] }));
-    expect((await h.deps.store.get("ses-1"))?.pendingTurn).toBe(true);
+    expect((await savedRecord(h)).pendingTurn).toBe(true);
     await h.deps.pool.get("ses-1")!.proc.dispose();
 
     const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A")];
@@ -4153,7 +4208,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(replay[0]).toContain("<conversation-checkpoint>");
     expect(replay[0]).toContain("read a");
     expect(replay[0]).toContain("file A");
-    expect((await h.deps.store.get("ses-1"))?.agySessionId).toBe("s2");
+    expect((await savedRecord(h)).agySessionId).toBe("s2");
   });
 
   it("clears pendingTurn once a tool-calls turn settles so idle restart still uses session/resume", async () => {
@@ -4181,12 +4236,12 @@ describe("AgyAcpLanguageModel", () => {
     const h1 = [user("read a")];
     const first = await run(h, opts(h1, { tools: [READ_TOOL] }));
     expect(finishOf(first).finishReason.unified).toBe("tool-calls");
-    expect((await h.deps.store.get("ses-1"))?.pendingTurn).toBe(true);
+    expect((await savedRecord(h)).pendingTurn).toBe(true);
 
     const h2 = [...h1, assistantCall("t1", { path: "a" }), toolResult("t1", "file A")];
     const second = await run(h, opts(h2, { tools: [READ_TOOL] }));
     expect(finishOf(second).finishReason.unified).toBe("stop");
-    expect((await h.deps.store.get("ses-1"))?.pendingTurn).toBeUndefined();
+    expect((await savedRecord(h)).pendingTurn).toBeUndefined();
 
     await h.deps.pool.get("ses-1")!.proc.dispose();
 
@@ -4461,7 +4516,7 @@ describe("AgyAcpLanguageModel", () => {
     const badModel = new AgyAcpLanguageModel("claude-sonnet-4-6", h.deps);
     const third = await collect((await badModel.doStream(opts(h3, { tools: [READ_TOOL] }))).stream);
     expect(errorsOf(third)).toHaveLength(1);
-    expect(errorsOf(third)[0].error.message).toContain("unsupported model");
+    expect(at(errorsOf(third)).error.message).toContain("unsupported model");
 
     // Switching back to the valid model delivers lateResults, priorDeferred, and decisionBlocks once in order.
     const fourth = await run(h, opts(h3, { tools: [READ_TOOL] }));
@@ -4763,7 +4818,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(bridgeTexts(h)).toEqual(["file A"]);
     const methods = h
       .entries()
-      .filter((e) => e.kind === "recv" && (e.message.method === "session/prompt" || e.message.method === "session/set_model"))
+      .filter((e): e is Received => e.kind === "recv" && (e.message.method === "session/prompt" || e.message.method === "session/set_model"))
       .map((e) => e.message.method);
     expect(methods).toEqual(["session/prompt", "session/set_model", "session/prompt"]);
     expect(promptTexts(h)).toEqual([["read a"], ["switch and steer"]]);
@@ -4771,14 +4826,14 @@ describe("AgyAcpLanguageModel", () => {
 
   it("resolves per-session cwd via resolveCwd for both child process cwd and session/new cwd", async () => {
     const sessionDir = mkdtempSync(path.join(os.tmpdir(), "agy-lm-cwd-"));
-    const resolveCwd = vi.fn(async (id: string) => (id === "ses-cwd" ? sessionDir : undefined));
+    const resolveCwd = vi.fn((id: string) => Effect.succeed(id === "ses-cwd" ? sessionDir : undefined));
     const h = harness([INIT, AUTH, NEW, PROMPT_OK], { deps: { resolveCwd } });
 
     const parts = await run(h, opts([user("hi")], {}, "ses-cwd"));
     expect(errorsOf(parts)).toEqual([]);
     expect(resolveCwd).toHaveBeenCalledWith("ses-cwd");
-    expect(h.starts()[0].cwd).toBe(realpathSync(sessionDir));
-    expect(h.recv("session/new")[0].message.params.cwd).toBe(sessionDir);
+    expect(at(h.starts()).cwd).toBe(realpathSync(sessionDir));
+    expect(paramsOf(h, "session/new").cwd).toBe(sessionDir);
   });
 
   it("replaces the live session and checkpoints history when resolveCwd changes for the same session", async () => {
@@ -4797,14 +4852,14 @@ describe("AgyAcpLanguageModel", () => {
           ],
         ],
       },
-      { deps: { resolveCwd: async () => currentDir } },
+      { deps: { resolveCwd: () => Effect.succeed(currentDir) } },
     );
 
     const first = await run(h, opts([user("first")], {}, "ses-move"));
     expect(errorsOf(first)).toEqual([]);
     expect(h.starts()).toHaveLength(1);
-    expect(h.starts()[0].cwd).toBe(realpathSync(dirA));
-    expect(h.recv("session/new")[0].message.params.cwd).toBe(dirA);
+    expect(at(h.starts()).cwd).toBe(realpathSync(dirA));
+    expect(paramsOf(h, "session/new").cwd).toBe(dirA);
 
     currentDir = dirB;
     const second = await run(
@@ -4813,30 +4868,30 @@ describe("AgyAcpLanguageModel", () => {
     );
     expect(errorsOf(second)).toEqual([]);
     expect(h.starts()).toHaveLength(2);
-    expect(h.starts()[1].cwd).toBe(realpathSync(dirB));
-    expect(h.recv("session/new")[1].message.params.cwd).toBe(dirB);
+    expect(at(h.starts(), 1).cwd).toBe(realpathSync(dirB));
+    expect(paramsOf(h, "session/new", 1).cwd).toBe(dirB);
     const prompts = promptTexts(h);
     expect(prompts[1]![0]).toContain("<conversation-checkpoint>");
     expect(prompts[1]![1]).toBe("second");
-    expect((await h.deps.store.get("ses-move"))!.agySessionId).toBe("s2");
+    expect((await savedRecord(h, "ses-move")).agySessionId).toBe("s2");
   });
 
   it("falls back to deps.cwd when resolveCwd returns empty or rejects", async () => {
     const resolveCwd = vi
-      .fn<() => Promise<string | undefined>>()
-      .mockResolvedValueOnce("")
-      .mockRejectedValueOnce(new Error("lookup failed"));
+      .fn<() => Effect.Effect<string | undefined, Error>>()
+      .mockReturnValueOnce(Effect.succeed(""))
+      .mockReturnValueOnce(Effect.fail(new Error("lookup failed")));
     const h = harness([INIT, AUTH, NEW, PROMPT_OK], { deps: { resolveCwd } });
 
     const first = await run(h, opts([user("first")], {}, "ses-fallback-1"));
     expect(errorsOf(first)).toEqual([]);
-    expect(h.starts()[0].cwd).toBe(realpathSync(h.dir));
-    expect(h.recv("session/new")[0].message.params.cwd).toBe(h.dir);
+    expect(at(h.starts()).cwd).toBe(realpathSync(h.dir));
+    expect(paramsOf(h, "session/new").cwd).toBe(h.dir);
 
     const second = await run(h, opts([user("second")], {}, "ses-fallback-2"));
     expect(errorsOf(second)).toEqual([]);
-    expect(h.starts()[1].cwd).toBe(realpathSync(h.dir));
-    expect(h.recv("session/new")[1].message.params.cwd).toBe(h.dir);
+    expect(at(h.starts(), 1).cwd).toBe(realpathSync(h.dir));
+    expect(paramsOf(h, "session/new", 1).cwd).toBe(h.dir);
     expect(h.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("lookup failed"));
   });
 
@@ -4859,7 +4914,7 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.recv("session/close")).toHaveLength(0);
     expect(h.recv("session/new")).toHaveLength(1);
     expect(h.recv("session/set_model")).toHaveLength(1);
-    expect(h.recv("session/set_model")[0].message.params).toEqual({
+    expect(paramsOf(h, "session/set_model")).toEqual({
       sessionId: "s1",
       modelId: "claude-sonnet-4-6",
     });
@@ -4914,9 +4969,9 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.starts()).toHaveLength(2);
     expect(h.recv("session/new")).toHaveLength(1);
     expect(h.recv("session/resume")).toHaveLength(1);
-    expect(h.recv("session/resume")[0].message.params.sessionId).toBe("s1");
+    expect(paramsOf(h, "session/resume").sessionId).toBe("s1");
     expect(h.recv("session/set_model")).toHaveLength(1);
-    expect(h.recv("session/set_model")[0].message.params).toEqual({
+    expect(paramsOf(h, "session/set_model")).toEqual({
       sessionId: "s1",
       modelId: "claude-sonnet-4-6",
     });
@@ -4955,19 +5010,19 @@ describe("AgyAcpLanguageModel", () => {
     expect(errorsOf(second)).toEqual([]);
     expect(finishOf(second).finishReason.unified).toBe("stop");
     expect(h.starts()).toHaveLength(1);
-    expect(h.recv("session/close")[0].message.params).toEqual({ sessionId: "s1" });
+    expect(paramsOf(h, "session/close")).toEqual({ sessionId: "s1" });
     expect(h.recv("session/new")).toHaveLength(2);
     expect(h.recv("session/set_model")).toHaveLength(1);
-    expect(h.recv("session/set_model")[0].message.params).toEqual({
+    expect(paramsOf(h, "session/set_model")).toEqual({
       sessionId: "s2",
       modelId: "claude-sonnet-4-6",
     });
     const postNewMethods = h
       .entries()
-      .filter((e) => e.kind === "recv" && e.message.params?.sessionId === "s2")
+      .filter((e): e is Received => e.kind === "recv" && e.message.params?.sessionId === "s2")
       .map((e) => e.message.method);
     expect(postNewMethods).toEqual(["session/set_model", "session/set_config_option", "session/prompt"]);
-    expect((await h.deps.store.get("ses-1"))!.agySessionId).toBe("s2");
+    expect((await savedRecord(h)).agySessionId).toBe("s2");
   });
 
   it("switches model before a follow-up turn after a resumed turn settles", async () => {
@@ -5000,14 +5055,58 @@ describe("AgyAcpLanguageModel", () => {
     expect(h.starts()).toHaveLength(1);
     const sessionMethods = h
       .entries()
-      .filter((e) => e.kind === "recv" && (e.message.method === "session/prompt" || e.message.method === "session/set_model"))
+      .filter((e): e is Received => e.kind === "recv" && (e.message.method === "session/prompt" || e.message.method === "session/set_model"))
       .map((e) => e.message.method);
     expect(sessionMethods).toEqual(["session/prompt", "session/set_model", "session/prompt"]);
-    expect(h.recv("session/set_model")[0].message.params).toEqual({
+    expect(paramsOf(h, "session/set_model")).toEqual({
       sessionId: "s1",
       modelId: "claude-sonnet-4-6",
     });
     expect(promptTexts(h)[1]![0]).toBe('<tool-result id="t1">\nlate A\n</tool-result>');
+  });
+
+  it("routes context updates to the initiating account across a warm handover with a parked turn", async () => {
+    const original = { method: "oauth-personal", identity: "account", epoch: 1 } as const;
+    const current = { ...original, epoch: 2 };
+    const onModels = vi.fn();
+    const onAuthStatus = vi.fn();
+    const before = vi.fn();
+    const after = vi.fn();
+    const usage = (size: number) => ({
+      method: "session/update",
+      params: { sessionId: "s1", update: { sessionUpdate: "usage_update", used: 10, size } },
+    });
+    const h = harness([
+      INIT, AUTH, NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        notifyAfter: [usage(10_000), chunk("done")],
+        reply: END,
+      },
+      { expect: "session/set_model", notify: [usage(20_000)], reply: {} },
+      { expect: "session/prompt", notify: [usage(30_000), chunk("ok")], reply: END },
+    ], { deps: { auth: () => Effect.succeed(original), onModels, onAuthStatus, onContextLimit: before } });
+    const settings = { tools: [READ_TOOL] };
+    const history = [user("read a")];
+    const first = await h.model.doGenerate(opts(history, settings));
+    expect(first.finishReason.unified).toBe("tool-calls");
+    expect(onModels).toHaveBeenCalledWith(MODELS, original);
+    expect(onAuthStatus).toHaveBeenCalledWith(undefined, original);
+    expect(before).not.toHaveBeenCalled();
+
+    const next = new AgyAcpLanguageModel("claude-sonnet-4-6", {
+      ...h.deps, auth: () => Effect.succeed(current), onContextLimit: after,
+    });
+    await next.doGenerate(opts([
+      ...history, assistantCall("t1", { path: "a" }), toolResult("t1", "file A"), user("follow up"),
+    ], settings));
+    expect(h.starts()).toHaveLength(1);
+    expect(before.mock.calls).toEqual([["m1", 10_000, original]]);
+    expect(after.mock.calls).toEqual([
+      ["claude-sonnet-4-6", 20_000, current],
+      ["claude-sonnet-4-6", 30_000, current],
+    ]);
   });
 
   it("invokes onContextLimit from usage_update during session/prompt and ignores invalid sizes", async () => {
@@ -5043,7 +5142,7 @@ describe("AgyAcpLanguageModel", () => {
     const parts = await run(h, opts([user("hi")]));
     expect(errorsOf(parts)).toEqual([]);
     expect(onContextLimit).toHaveBeenCalledTimes(1);
-    expect(onContextLimit).toHaveBeenCalledWith("m1", 1_048_576);
+    expect(onContextLimit).toHaveBeenCalledWith("m1", 1_048_576, { method: "oauth-personal", identity: "none" });
   });
 
   it("invokes onContextLimit with the new modelId when usage_update arrives during session/set_model", async () => {
@@ -5083,7 +5182,7 @@ describe("AgyAcpLanguageModel", () => {
     );
     expect(errorsOf(second)).toEqual([]);
     expect(onContextLimit).toHaveBeenCalledTimes(1);
-    expect(onContextLimit).toHaveBeenCalledWith("claude-sonnet-4-6", 1_000_000);
+    expect(onContextLimit).toHaveBeenCalledWith("claude-sonnet-4-6", 1_000_000, { method: "oauth-personal", identity: "none" });
   });
 
   it("does not invoke onContextLimit when session/set_model rejects after emitting usage_update", async () => {
@@ -5131,7 +5230,7 @@ describe("AgyAcpLanguageModel", () => {
       ).stream,
     );
     expect(errorsOf(second)).toHaveLength(1);
-    expect(errorsOf(second)[0].error.message).toContain("unsupported model");
+    expect(at(errorsOf(second)).error.message).toContain("unsupported model");
     expect(onContextLimit).not.toHaveBeenCalled();
     expect(h.deps.pool.get("ses-1")?.currentModelId).toBe("m1");
     expect(h.deps.pool.get("ses-1")?.config.session.modelId).toBe("m1");
@@ -5143,7 +5242,97 @@ describe("AgyAcpLanguageModel", () => {
     );
     expect(errorsOf(third)).toEqual([]);
     expect(onContextLimit).toHaveBeenCalledTimes(1);
-    expect(onContextLimit).toHaveBeenCalledWith("m1", 1_048_576);
+    expect(onContextLimit).toHaveBeenCalledWith("m1", 1_048_576, { method: "oauth-personal", identity: "none" });
+  });
+});
+
+describe("AgyAcpLanguageModel pre-variant conversations", () => {
+  const low = { modelId: "gemini-neon-low", name: "Gemini Neon (Low)" };
+  const high = { modelId: "gemini-neon-high", name: "Gemini Neon (High)" };
+  const family = catalogModels([low, high]).get("gemini-neon")!;
+  const oldSystem = "instructions\n\n# Your Model\n- Name: Gemini Neon (Low)\n- Provider ID: google-agy-acp\n- Model ID: gemini-neon-low";
+  const currentSystem = "instructions\n\n# Your Model\n- Name: Gemini Neon\n- Provider ID: google-agy-acp\n- Model ID: gemini-neon";
+  const oldPrompt = [system(oldSystem), user("remember alpha")];
+  const reply: LanguageModelV3Message = { role: "assistant", content: [{ type: "text", text: "ok" }] };
+  const next = [system(currentSystem), user("remember alpha"), reply, user("beta")];
+  const init = {
+    expect: "initialize",
+    reply: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } },
+  };
+  const models = { availableModels: [low, high], currentModelId: low.modelId };
+  const openOld = { expect: "session/new", reply: { sessionId: "s1", models } };
+  const openNew = { expect: "session/new", reply: { sessionId: "s1", models: { ...models, currentModelId: high.modelId } } };
+  const firstRun = [init, AUTH, openOld, PROMPT_OK];
+  const switched = { expect: "session/set_model", reply: {} };
+
+  it.each(["resume", "fork"])("uses the current identity and reuses the fresh session after expired session/%s", async (mode) => {
+    const expired = { expect: `session/${mode}`, error: { code: -32002, message: "session not found" } };
+    const h = harness({ runs: [firstRun, [init, AUTH, expired, openNew, PROMPT_OK, PROMPT_OK]] }, { modelId: low.modelId });
+    await h.model.doGenerate(opts(oldPrompt));
+    const old = await savedRecord(h);
+    await h.deps.pool.release("ses-1");
+    const key = mode === "fork" ? "child" : "ses-1";
+    const headers = { "X-OpenCode-Session-Id": key, ...(mode === "fork" ? { [FORK_HEADER]: "ses-1" } : {}) };
+    const model = new AgyAcpLanguageModel(high.modelId, h.deps, family);
+    await model.doGenerate(opts(next, { headers }));
+    expect(paramsOf(h, expired.expect)._meta.antigravity.systemPrompt.append).toBe(oldSystem);
+    expect(paramsOf(h, "session/new", 1)._meta.antigravity.systemPrompt.append).toBe(currentSystem);
+    const fresh = await savedRecord(h, key);
+    expect(fresh.fingerprint).not.toBe(old.fingerprint);
+    expect(fresh.fingerprint).toBe(h.deps.pool.get(key)?.fingerprint);
+    expect(promptTexts(h)[1]![0]).toContain("remember alpha");
+
+    await model.doGenerate(opts([...next, reply, user("gamma")], { headers }));
+    expect(h.starts()).toHaveLength(2);
+    expect(h.recv("session/new")).toHaveLength(2);
+    expect(h.recv(expired.expect)).toHaveLength(1);
+    expect(promptTexts(h)[2]).toEqual(["gamma"]);
+  });
+
+  it.each(["resume", "fork"])("surfaces a model selection failure after session/%s without replaying history", async (mode) => {
+    const attach = { expect: `session/${mode}`, reply: { sessionId: "s1", models } };
+    const rejected = { expect: "session/set_model", error: { code: -32002, message: "model temporarily unavailable" } };
+    const h = harness({ runs: [
+      firstRun,
+      [init, AUTH, attach, rejected, openNew, PROMPT_OK],
+      [init, AUTH, attach, switched, PROMPT_OK],
+    ] }, { modelId: low.modelId });
+    await h.model.doGenerate(opts(oldPrompt));
+    await h.deps.pool.release("ses-1");
+    const headers = mode === "fork"
+      ? { "X-OpenCode-Session-Id": "child", [FORK_HEADER]: "ses-1" }
+      : { "X-OpenCode-Session-Id": "ses-1" };
+    const model = new AgyAcpLanguageModel(high.modelId, h.deps, family);
+    await expect(model.doGenerate(opts(next, { headers }))).rejects.toThrow("model temporarily unavailable");
+    expect(h.recv("session/new")).toHaveLength(1);
+    expect(promptTexts(h)).toEqual([["remember alpha"]]);
+    await model.doGenerate(opts(next, { headers }));
+    expect(h.recv(attach.expect)).toHaveLength(2);
+    expect(promptTexts(h)[1]).toEqual(["beta"]);
+  });
+
+  it("drains a warm pre-variant MCP turn before switching levels without replay", async () => {
+    const h = harness([
+      init, AUTH, openOld,
+      {
+        expect: "session/prompt",
+        callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
+        notifyAfter: [chunk("ok")], reply: END,
+      },
+      switched, PROMPT_OK,
+    ], { modelId: low.modelId });
+    const settings = { tools: [READ_TOOL] };
+    const pending = await h.model.doGenerate(opts(oldPrompt, settings));
+    expect(pending.finishReason.unified).toBe("tool-calls");
+    const model = new AgyAcpLanguageModel(high.modelId, h.deps, family);
+    const resumed = [system(currentSystem), user("remember alpha"), assistantCall("t1", { path: "a" }), toolResult("t1", "file A")];
+    await model.doGenerate(opts(resumed, settings));
+    expect(bridgeTexts(h)).toEqual(["file A"]);
+    expect(h.recv("session/set_model")).toHaveLength(0);
+    await model.doGenerate(opts([...resumed, reply, user("beta")], settings));
+    expect(h.starts()).toHaveLength(1);
+    expect(paramsOf(h, "session/set_model").modelId).toBe(high.modelId);
+    expect(promptTexts(h)).toEqual([["remember alpha"], ["beta"]]);
   });
 });
 
@@ -5153,7 +5342,7 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
     callMcp: { tool: "read", args: { path: "a" }, toolCallId: "t1" },
   };
   const textOf = (parts: LanguageModelV3StreamPart[]) =>
-    parts.filter((p) => p.type === "text-delta").map((p: any) => p.delta);
+    parts.filter((p) => p.type === "text-delta").map((p) => p.delta);
 
   it("cancel_ignored_by_agy_respawns_after_grace", async () => {
     const claims = trackClaims();
@@ -5213,7 +5402,7 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
       { expect: "session/prompt", notify: [chunk("two")], reply: END },
     ]);
     const firstHistory = [user("a")];
-    const secondHistory = [...firstHistory, { role: "assistant", content: [{ type: "text", text: "one" }] } as const, user("b")];
+    const secondHistory: LanguageModelV3Message[] = [...firstHistory, { role: "assistant", content: [{ type: "text", text: "one" }] }, user("b")];
     const aborted = new AbortController();
     const [a, b, c] = await Promise.all([
       run(h, opts(firstHistory)),
@@ -5258,7 +5447,7 @@ describe("AgyAcpLanguageModel turn lifecycle", () => {
     const gate = new Promise<void>((resolve) => {
       open = resolve;
     });
-    const ensurePlugin = vi.fn(() => gate);
+    const ensurePlugin = vi.fn((): Effect.Effect<string> => Effect.as(Effect.promise(() => gate), path.join(h.dir, "agy")));
     const h = harness([INIT, AUTH, NEW, PROMPT_OK], { deps: { ensurePlugin } });
     const { stream } = await h.model.doStream(opts([user("a")]));
     await waitFor(() => ensurePlugin.mock.calls.length > 0);
@@ -5312,7 +5501,7 @@ describe("AgyAcpLanguageModel session/fork for OpenCode forked sessions", () => 
   const textOf = (parts: LanguageModelV3StreamPart[]) =>
     parts
       .filter((p) => p.type === "text-delta")
-      .map((p: any) => p.delta)
+      .map((p) => p.delta)
       .join("");
 
   it("forks the parent agy session on a tip fork and sends only the delta message", async () => {
@@ -5346,11 +5535,11 @@ describe("AgyAcpLanguageModel session/fork for OpenCode forked sessions", () => 
     expect(errorsOf(c1)).toHaveLength(0);
     expect(textOf(c1)).toBe("a2");
     expect(h.recv("session/fork")).toHaveLength(1);
-    expect(h.recv("session/fork")[0].message.params.sessionId).toBe("s-parent");
+    expect(paramsOf(h, "session/fork").sessionId).toBe("s-parent");
     expect(h.recv("session/new")).toHaveLength(1); // parent only; child used session/fork
-    const childPrompt1 = h.recv("session/prompt")[1].message.params;
+    const childPrompt1 = paramsOf(h, "session/prompt", 1);
     expect(childPrompt1).toEqual({ sessionId: "s-child", prompt: [{ type: "text", text: "u2" }] });
-    expect((await h.deps.store.get("ses-child"))?.agySessionId).toBe("s-child");
+    expect((await savedRecord(h, "ses-child")).agySessionId).toBe("s-child");
 
     // Child turn 2 continues directly on s-child without re-forking.
     const c2 = await run(
@@ -5361,7 +5550,7 @@ describe("AgyAcpLanguageModel session/fork for OpenCode forked sessions", () => 
     );
     expect(textOf(c2)).toBe("a3");
     expect(h.recv("session/fork")).toHaveLength(1);
-    expect(h.recv("session/prompt")[2].message.params).toEqual({
+    expect(paramsOf(h, "session/prompt", 2)).toEqual({
       sessionId: "s-child",
       prompt: [{ type: "text", text: "u3" }],
     });
@@ -5400,10 +5589,10 @@ describe("AgyAcpLanguageModel session/fork for OpenCode forked sessions", () => 
     expect(textOf(branch)).toBe("b2");
     expect(h.recv("session/fork")).toHaveLength(0);
     expect(h.recv("session/new")).toHaveLength(2);
-    const branchPrompt = h.recv("session/prompt")[2].message.params.prompt;
-    expect(branchPrompt[0].text).toContain("<conversation-checkpoint>");
-    expect(branchPrompt[0].text).toContain("u1");
-    expect(branchPrompt[0].text).not.toContain("u2");
+    const branchPrompt = paramsOf(h, "session/prompt", 2).prompt;
+    expect(at(branchPrompt).text).toContain("<conversation-checkpoint>");
+    expect(at(branchPrompt).text).toContain("u1");
+    expect(at(branchPrompt).text).not.toContain("u2");
     expect(branchPrompt[1]).toEqual({ type: "text", text: "branch-q" });
   });
 
@@ -5437,7 +5626,7 @@ describe("AgyAcpLanguageModel session/fork for OpenCode forked sessions", () => 
     expect(textOf(c1)).toBe("a2");
     expect(h1.recv("session/fork")).toHaveLength(1);
     expect(h1.recv("session/new")).toHaveLength(2);
-    expect(h1.recv("session/prompt")[1].message.params.prompt[0].text).toContain("<conversation-checkpoint>");
+    expect(at(paramsOf(h1, "session/prompt", 1).prompt).text).toContain("<conversation-checkpoint>");
     expect(h1.deps.log).toHaveBeenCalledWith("warn", expect.stringContaining("session/fork failed"));
 
     // 2. Older agy without sessionCapabilities.fork -> skips session/fork and replays cleanly
@@ -5467,7 +5656,7 @@ describe("AgyAcpLanguageModel session/fork for OpenCode forked sessions", () => 
     expect(errorsOf(c2)).toHaveLength(0);
     expect(textOf(c2)).toBe("a2");
     expect(h2.recv("session/fork")).toHaveLength(0);
-    expect(h2.recv("session/prompt")[1].message.params.prompt[0].text).toContain("<conversation-checkpoint>");
+    expect(at(paramsOf(h2, "session/prompt", 1).prompt).text).toContain("<conversation-checkpoint>");
   });
 
   it("skips session/fork when parent fingerprint differs or parent has an in-flight turn", async () => {
@@ -5555,7 +5744,7 @@ describe("AgyAcpLanguageModel session/fork for compaction and generate side call
   const textOf = (parts: LanguageModelV3StreamPart[]) =>
     parts
       .filter((p) => p.type === "text-delta")
-      .map((p: any) => p.delta)
+      .map((p) => p.delta)
       .join("");
   const sideHeaders = (kind: string, session = "ses-1") => ({
     headers: { "X-OpenCode-Session-Id": session, "X-OpenCode-Request-Kind": kind },
@@ -5584,11 +5773,11 @@ describe("AgyAcpLanguageModel session/fork for compaction and generate side call
           ],
         ],
       },
-      { deps: { resolveCwd: () => worktree } },
+      { deps: { resolveCwd: () => Effect.succeed(worktree) } },
     );
 
     await run(h, opts([system("Primary sys"), user("u1")], {}, "ses-1"));
-    const beforeStore = await h.deps.store.get("ses-1");
+    const beforeStore = await savedRecord(h);
 
     // 1. Compaction spawns opencode-side, forks s-primary, sends only the compaction template, and closes the fork.
     const compact = await run(
@@ -5598,9 +5787,9 @@ describe("AgyAcpLanguageModel session/fork for compaction and generate side call
     expect(errorsOf(compact)).toHaveLength(0);
     expect(textOf(compact)).toBe("## Objective\nDone");
     expect(h.starts()).toHaveLength(2);
-    expect(h.starts()[1].argv).toEqual([...AGY_SIDE_SPAWN_ARGS]);
+    expect(at(h.starts(), 1).argv).toEqual([...AGY_SIDE_SPAWN_ARGS]);
     expect(h.deps.pool.get(SIDE_POOL_KEY)?.bridge).toBeUndefined();
-    expect(h.recv("session/fork")[0].message.params).toEqual({
+    expect(paramsOf(h, "session/fork")).toEqual({
       sessionId: "s-primary",
       cwd: worktree,
       mcpServers: [],
@@ -5610,12 +5799,12 @@ describe("AgyAcpLanguageModel session/fork for compaction and generate side call
         },
       },
     });
-    expect(h.recv("session/prompt")[1].message.params).toEqual({
+    expect(paramsOf(h, "session/prompt", 1)).toEqual({
       sessionId: "s-compact",
       prompt: [{ type: "text", text: "Compact using template" }],
     });
-    expect(h.recv("session/close")[0].message.params).toEqual({ sessionId: "s-compact" });
-    expect(await h.deps.store.get("ses-1")).toEqual(beforeStore);
+    expect(paramsOf(h, "session/close")).toEqual({ sessionId: "s-compact" });
+    expect(await savedRecord(h)).toEqual(beforeStore);
 
     // 2. ctx.session.generate reuses the same warm opencode-side process and forks s-primary with caller system prompt.
     const gen = await run(
@@ -5626,15 +5815,15 @@ describe("AgyAcpLanguageModel session/fork for compaction and generate side call
     expect(textOf(gen)).toBe("Status OK");
     expect(h.starts()).toHaveLength(2);
     expect(h.recv("session/fork")).toHaveLength(2);
-    expect(h.recv("session/fork")[1].message.params._meta.antigravity.systemPrompt.append).toBe(
+    expect(paramsOf(h, "session/fork", 1)._meta.antigravity.systemPrompt.append).toBe(
       `Gen sys\n\n${SIDE_CALL_SYSTEM_TEXT}`,
     );
-    expect(h.recv("session/prompt")[2].message.params).toEqual({
+    expect(paramsOf(h, "session/prompt", 2)).toEqual({
       sessionId: "s-gen",
       prompt: [{ type: "text", text: "Summarize status" }],
     });
     expect(h.recv("session/close").map((e) => e.message.params.sessionId)).toEqual(["s-compact", "s-gen"]);
-    expect(await h.deps.store.get("ses-1")).toEqual(beforeStore);
+    expect(await savedRecord(h)).toEqual(beforeStore);
   });
 
   it("falls back to session/new with full checkpoint when compaction session/fork fails, and skips re-forking on retry", async () => {
@@ -5670,8 +5859,8 @@ describe("AgyAcpLanguageModel session/fork for compaction and generate side call
     expect(textOf(compact)).toBe("Summary");
     expect(h.recv("session/fork")).toHaveLength(1);
     expect(h.recv("session/new")).toHaveLength(3); // primary + s-fb-1 + s-fb-2
-    expect(h.recv("session/prompt")[1].message.params.prompt[0].text).toContain("<conversation-checkpoint>");
-    expect(h.recv("session/prompt")[2].message.params.prompt[0].text).toContain("<conversation-checkpoint>");
+    expect(at(paramsOf(h, "session/prompt", 1).prompt).text).toContain("<conversation-checkpoint>");
+    expect(at(paramsOf(h, "session/prompt", 2).prompt).text).toContain("<conversation-checkpoint>");
     expect(h.recv("session/close").map((e) => e.message.params.sessionId)).toEqual(["s-fb-1", "s-fb-2"]);
   });
 
@@ -5705,11 +5894,11 @@ describe("AgyAcpLanguageModel session/fork for compaction and generate side call
     expect(errorsOf(compact)).toHaveLength(0);
     expect(textOf(compact)).toBe("Compacted");
     expect(h.recv("session/fork")).toHaveLength(2);
-    expect(h.recv("session/prompt")[1].message.params).toEqual({
+    expect(paramsOf(h, "session/prompt", 1)).toEqual({
       sessionId: "s-f1",
       prompt: [{ type: "text", text: "Compact now" }],
     });
-    expect(h.recv("session/prompt")[2].message.params).toEqual({
+    expect(paramsOf(h, "session/prompt", 2)).toEqual({
       sessionId: "s-f2",
       prompt: [{ type: "text", text: "Compact now" }],
     });
@@ -5753,7 +5942,7 @@ describe("AgyAcpLanguageModel session/fork for compaction and generate side call
           ],
         ],
       },
-      { deps: { auth: async () => ({ method: "oauth-personal", identity: authIdentity }) } },
+      { deps: { auth: () => Effect.succeed({ method: "oauth-personal", identity: authIdentity }) } },
     );
 
     await run(h, opts([system("SYS"), user("u1")], {}, "ses-1"));
@@ -5812,18 +6001,18 @@ describe("AgyAcpLanguageModel session/fork for compaction and generate side call
     expect(textOf(compact)).toBe("Recovered");
     expect(h.starts()).toHaveLength(3);
     expect(h.recv("session/fork")).toHaveLength(2);
-    expect(h.recv("session/prompt")[2].message.params).toEqual({
+    expect(paramsOf(h, "session/prompt", 2)).toEqual({
       sessionId: "s-compact",
       prompt: [{ type: "text", text: "Compact now" }],
     });
   });
 });
 
-async function waitForRecord(h: Harness, pred: (r: any) => boolean) {
+async function waitForRecord(h: Harness, pred: (r: SessionRecord | undefined) => boolean) {
   const deadline = Date.now() + 5000;
   for (;;) {
-    const r = await h.deps.store.get("ses-1");
-    if (pred(r)) return r!;
+    const r = await Effect.runPromise(h.deps.store.get("ses-1"));
+    if (r && pred(r)) return r;
     if (Date.now() > deadline) throw new Error("record wait timed out");
     await new Promise((res) => setTimeout(res, 10));
   }

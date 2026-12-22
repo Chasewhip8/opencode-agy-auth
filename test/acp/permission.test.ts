@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { decidePermission } from "../../src/acp/permission";
 import type { AcpPermissionOption, AcpPermissionRequest } from "../../src/acp/process";
+import { StreamMapper } from "../../src/acp/stream-map";
 
 const BOTH: AcpPermissionOption[] = [
   { optionId: "allow", name: "Allow", kind: "allow_once" },
@@ -21,6 +22,23 @@ const bridgeCall = {
 };
 
 describe("decidePermission", () => {
+  it("allows the handoff once and leaves execution and read permissions to OpenCode", () => {
+    const options: AcpPermissionOption[] = [{ kind: "allow_always", optionId: "always" }, ...BOTH];
+    const bridge = { ...bridgeCall, sessionUpdate: "tool_call" as const };
+    expect(decidePermission(req(bridge, options)).response.outcome).toEqual({ outcome: "selected", optionId: "allow" });
+    const [call] = new StreamMapper().map(bridge).parts;
+    if (call?.type !== "tool-call") throw new Error("Expected an OpenCode tool call");
+    expect(call.toolName).toBe("read");
+    expect(JSON.parse(call.input)).toEqual({ path: "a" });
+    expect(call.providerExecuted).toBeFalsy();
+    for (const toolCall of [
+      { ...bridge, name: "read_file" },
+      { ...bridge, rawInput: { ...bridge.rawInput, ServerName: "other" } },
+    ]) {
+      expect(decidePermission(req(toolCall, options)).response.outcome).toEqual({ outcome: "selected", optionId: "deny" });
+    }
+  });
+
   it("allows a bridge call with allow_once", () => {
     expect(decidePermission(req(bridgeCall))).toEqual({
       response: { outcome: { outcome: "selected", optionId: "allow" } },
@@ -64,10 +82,9 @@ describe("decidePermission", () => {
     mkdirSync(path.dirname(shellOut), { recursive: true });
     writeFileSync(toolOut, "x");
     writeFileSync(shellOut, "1\n");
-    const env = { XDG_DATA_HOME: data };
     try {
       for (const file of [toolOut, shellOut]) {
-        const r = decidePermission(req({ toolCallId: "r1", name: "read_file", rawInput: { Path: file } }), env);
+        const r = decidePermission(req({ toolCallId: "r1", name: "read_file", rawInput: { Path: file } }));
         expect(r).toEqual({ response: { outcome: { outcome: "selected", optionId: "deny" } }, allowed: false });
       }
     } finally {

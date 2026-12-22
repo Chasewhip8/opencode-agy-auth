@@ -15,7 +15,7 @@ describe("createAgyDebugLog", () => {
   it("writes timestamped lines to the data dir by default", () => {
     const dir = tmp();
     const log = createAgyDebugLog({ AGY_ACP_DEBUG: "1", XDG_DATA_HOME: dir });
-    log!("spawn", "pid=1");
+    log?.("spawn", "pid=1");
     const file = path.join(dir, "opencode", "agy-acp", "debug.log");
     const text = readFileSync(file, "utf8");
     expect(text).toMatch(/^\d{4}-\d{2}-\d{2}T\S+ spawn pid=1\n$/);
@@ -24,23 +24,35 @@ describe("createAgyDebugLog", () => {
 
   it("honours AGY_ACP_DEBUG_FILE", () => {
     const file = path.join(tmp(), "nested", "x.log");
-    createAgyDebugLog({ AGY_ACP_DEBUG: "1", AGY_ACP_DEBUG_FILE: file })!("a", "b");
+    createAgyDebugLog({ AGY_ACP_DEBUG: "1", AGY_ACP_DEBUG_FILE: file })?.("a", "b");
     expect(readFileSync(file, "utf8")).toContain(" a b\n");
   });
 
   it("redacts the given secrets", () => {
     const file = path.join(tmp(), "x.log");
     const log = createAgyDebugLog({ AGY_ACP_DEBUG: "1", AGY_ACP_DEBUG_FILE: file }, ["s3cret", undefined, ""]);
-    log!("out", '{"token":"s3cret","again":"s3cret"}');
+    log?.("out", '{"token":"s3cret","again":"s3cret"}');
     const text = readFileSync(file, "utf8");
     expect(text).not.toContain("s3cret");
     expect(text).toContain('{"token":"[redacted]","again":"[redacted]"}');
   });
 
+  it("redacts overlapping secrets and their JSON-escaped values in RPC traces", () => {
+    const file = path.join(tmp(), "x.log");
+    const secret = 'shared"prefix\\suffix';
+    const log = createAgyDebugLog({ AGY_ACP_DEBUG: "1", AGY_ACP_DEBUG_FILE: file }, ["shared", secret]);
+    log?.("rpc>", JSON.stringify({ value: secret }));
+    log?.("stderr", secret);
+    const text = readFileSync(file, "utf8");
+    expect(text).toContain('rpc> {"value":"[redacted]"}');
+    expect(text).toContain("stderr [redacted]\n");
+    expect(text).not.toContain("suffix");
+  });
+
   it("never throws when the file cannot be written", () => {
     const dir = tmp();
     const log = createAgyDebugLog({ AGY_ACP_DEBUG: "1", AGY_ACP_DEBUG_FILE: dir });
-    expect(() => log!("a")).not.toThrow();
+    expect(() => log?.("a")).not.toThrow();
     expect(existsSync(path.join(dir, "a"))).toBe(false);
   });
 });

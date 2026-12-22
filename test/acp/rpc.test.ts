@@ -1,16 +1,20 @@
 import { spawn } from "node:child_process";
+import { getEventListeners } from "node:events";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
+import { Effect, Fiber } from "effect";
 import { describe, expect, it } from "vitest";
 import { JsonRpcConnection, JsonRpcError } from "../../src/acp/rpc";
+
+const run = Effect.runPromise;
 
 function setup() {
   const input = new PassThrough();
   const output = new PassThrough();
   const conn = new JsonRpcConnection(input, output);
-  const written: any[] = [];
+  const written: { id?: number | string; error?: { code: number; message: string } }[] = [];
   let buf = "";
   output.on("data", (c) => {
     buf += c.toString();
@@ -31,7 +35,7 @@ describe("JsonRpcConnection", () => {
     const output = new PassThrough();
     const seen: [string, string][] = [];
     const conn = new JsonRpcConnection(input, output, (dir, line) => seen.push([dir, line]));
-    const p = conn.request("m", { a: 1 });
+    const p = run(conn.request("m", { a: 1 }));
     input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, result: 2 })}\n`);
     await expect(p).resolves.toBe(2);
     expect(seen).toEqual([
@@ -42,31 +46,28 @@ describe("JsonRpcConnection", () => {
 
   it("resolves request with result", async () => {
     const { conn, written, send, tick } = setup();
-    const p = conn.request<{ ok: boolean }>("m", { a: 1 });
+    const p = run(conn.request("m", { a: 1 }));
     await tick();
     expect(written[0]).toMatchObject({ jsonrpc: "2.0", method: "m", params: { a: 1 } });
-    send({ jsonrpc: "2.0", id: written[0].id, result: { ok: true } });
+    send({ jsonrpc: "2.0", id: written[0]?.id, result: { ok: true } });
     await expect(p).resolves.toEqual({ ok: true });
   });
 
   it("rejects with JsonRpcError on error", async () => {
     const { conn, written, send, tick } = setup();
-    const p = conn.request("m", {});
+    const p = run(conn.request("m", {}));
     await tick();
-    send({ jsonrpc: "2.0", id: written[0].id, error: { code: -5, message: "bad", data: 1 } });
-    const err = await p.catch((e) => e);
-    expect(err).toBeInstanceOf(JsonRpcError);
-    expect(err.code).toBe(-5);
-    expect(err.message).toBe("bad");
-    expect(err.data).toBe(1);
+    send({ jsonrpc: "2.0", id: written[0]?.id, error: { code: -5, message: "bad", data: 1 } });
+    await expect(p).rejects.toBeInstanceOf(JsonRpcError);
+    await expect(p).rejects.toMatchObject({ code: -5, message: "bad", data: 1 });
   });
 
   it("times out and ignores late reply", async () => {
     const { conn, written, send, tick } = setup();
-    const p = conn.request("m", {}, { timeoutMs: 10 });
+    const p = run(conn.request("m", {}, { timeoutMs: 10 }));
     await expect(p).rejects.toThrow(/timed out/);
     expect(conn.isClosed).toBe(false);
-    send({ jsonrpc: "2.0", id: written[0].id, result: 1 });
+    send({ jsonrpc: "2.0", id: written[0]?.id, result: 1 });
     await tick();
     expect(written).toHaveLength(1);
   });
@@ -74,16 +75,49 @@ describe("JsonRpcConnection", () => {
   it("rejects on abort and ignores late reply", async () => {
     const { conn, written, send, tick } = setup();
     const ac = new AbortController();
-    const p = conn.request("m", {}, { signal: ac.signal });
+    const p = run(conn.request("m", {}, { signal: ac.signal }));
     await tick();
     ac.abort();
     await expect(p).rejects.toThrow(/abort/i);
-    send({ jsonrpc: "2.0", id: written[0].id, result: 1 });
+    send({ jsonrpc: "2.0", id: written[0]?.id, result: 1 });
     await tick();
     const pre = new AbortController();
     pre.abort();
-    await expect(conn.request("m", {}, { signal: pre.signal })).rejects.toThrow(/abort/i);
+    await expect(run(conn.request("m", {}, { signal: pre.signal }))).rejects.toThrow(/abort/i);
     expect(written).toHaveLength(1);
+  });
+
+  it("interrupts one pending request without disturbing the next reply or retaining abort listeners", async () => {
+    const { conn, written, send } = setup();
+    const { signal } = new AbortController();
+    const first = Effect.runFork(conn.request("first", {}, { signal, timeoutMs: 30_000 }));
+    const next = run(conn.request("next", {}, { signal }));
+    expect(getEventListeners(signal, "abort")).toHaveLength(2);
+    await run(Fiber.interrupt(first));
+    expect(getEventListeners(signal, "abort")).toHaveLength(1);
+    send({ jsonrpc: "2.0", id: written[0]?.id, result: "stale" });
+    send({ jsonrpc: "2.0", id: written[1]?.id, result: "current" });
+    await expect(next).resolves.toBe("current");
+    expect(getEventListeners(signal, "abort")).toHaveLength(0);
+  });
+
+  it("rejects a malformed error response without hanging or closing the transport", async () => {
+    const { conn, send } = setup();
+    const p = run(conn.request("bad", {}));
+    send({ id: 1, error: { code: "oops" } });
+    await expect(p).rejects.toThrow(/Malformed JSON-RPC error/);
+    expect(conn.isClosed).toBe(false);
+  });
+
+  it("rejects all outstanding replies when serialization fails synchronously", async () => {
+    const { conn } = setup();
+    const { signal } = new AbortController();
+    const first = run(conn.request("m", {}, { signal }));
+    const second = run(conn.request("n", { unsupported: 1n }, { signal }));
+    await expect(first).rejects.toThrow(/BigInt/i);
+    await expect(second).rejects.toThrow(/BigInt/i);
+    expect(getEventListeners(signal, "abort")).toHaveLength(0);
+    expect(conn.isClosed).toBe(true);
   });
 
   it("parses partial lines and multiple messages per chunk", async () => {
@@ -122,7 +156,7 @@ describe("JsonRpcConnection", () => {
 
   it("answers inbound requests via handler, unknown method -32601, throwing handler -32603", async () => {
     const { conn, written, send, tick } = setup();
-    conn.onRequest("ping", async (p: any) => ({ pong: p.x }));
+    conn.onRequest("ping", async (p) => ({ pong: p && typeof p === "object" && "x" in p ? p.x : null }));
     conn.onRequest("boom", () => {
       throw new Error("kaput");
     });
@@ -131,20 +165,36 @@ describe("JsonRpcConnection", () => {
     send({ jsonrpc: "2.0", id: 9, method: "boom" });
     await tick();
     expect(written.find((m) => m.id === 7)).toMatchObject({ result: { pong: 1 } });
-    expect(written.find((m) => m.id === 8).error.code).toBe(-32601);
-    expect(written.find((m) => m.id === 9).error).toMatchObject({ code: -32603, message: "kaput" });
+    expect(written.find((m) => m.id === 8)?.error?.code).toBe(-32601);
+    expect(written.find((m) => m.id === 9)?.error).toMatchObject({ code: -32603, message: "kaput" });
+  });
+
+  it("stops dispatch on close, including delayed permission replies", async () => {
+    const { conn, written, send, tick } = setup();
+    const calls: unknown[] = [];
+    const delayed = Promise.withResolvers<string>();
+    conn.onNotification("update", (params) => calls.push(params));
+    conn.onRequest("permission", () => delayed.promise);
+    send({ method: "permission", id: "perm" });
+    conn.close();
+    delayed.resolve("deny");
+    send({ method: "update", params: "late" });
+    send({ method: "unknown", id: "next" });
+    await tick();
+    expect(calls).toEqual([]);
+    expect(written).toEqual([]);
   });
 
   it("close(err) rejects in-flight requests; later requests reject; notify is no-op", async () => {
     const { conn, written, tick } = setup();
     expect(conn.isClosed).toBe(false);
-    const p = conn.request("m", {});
+    const p = run(conn.request("m", {}));
     await tick();
     conn.close(new Error("x"));
     expect(conn.isClosed).toBe(true);
     await expect(p).rejects.toThrow("x");
     await expect(conn.closed).resolves.toBeInstanceOf(Error);
-    await expect(conn.request("m", {})).rejects.toThrow();
+    await expect(run(conn.request("m", {}))).rejects.toThrow();
     const n = written.length;
     conn.notify("n", {});
     await tick();
@@ -153,7 +203,7 @@ describe("JsonRpcConnection", () => {
 
   it("input end and output error mark isClosed and reject pending requests", async () => {
     const { conn, input, tick } = setup();
-    const p = conn.request("m", {});
+    const p = run(conn.request("m", {}));
     await tick();
     input.end();
     await expect(conn.closed).resolves.toBeUndefined();
@@ -161,7 +211,7 @@ describe("JsonRpcConnection", () => {
     await expect(p).rejects.toThrow();
 
     const s2 = setup();
-    const p2 = s2.conn.request("m", {});
+    const p2 = run(s2.conn.request("m", {}));
     await s2.tick();
     const epipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
     s2.output.emit("error", epipe);
@@ -189,7 +239,7 @@ describe("fake-acp-agent fixture", () => {
       stdio: ["pipe", "pipe", "inherit"],
     });
     const conn = new JsonRpcConnection(child.stdout, child.stdin);
-    const res = await conn.request("initialize", { protocolVersion: 1 }, { timeoutMs: 5000 });
+    const res = await run(conn.request("initialize", { protocolVersion: 1 }, { timeoutMs: 5000 }));
     expect(res).toEqual({ protocolVersion: 1 });
     child.stdin.end();
     await new Promise((r) => child.on("close", r));

@@ -51,8 +51,8 @@ function errorText(e: unknown): string {
 }
 
 function probeStatus(e: unknown): { status: string; version?: string } | undefined {
-  if (e && typeof e === "object" && !(e instanceof Error) && typeof (e as any).status === "string") {
-    return e as { status: string; version?: string };
+  if (e && typeof e === "object" && !(e instanceof Error) && "status" in e && typeof e.status === "string") {
+    return "version" in e && typeof e.version === "string" ? { status: e.status, version: e.version } : { status: e.status };
   }
   return undefined;
 }
@@ -187,7 +187,7 @@ function apiCallSpec(
         retryAfterMs !== undefined
           ? { "retry-after": String(Math.max(0, Math.ceil(retryAfterMs / 1000))) }
           : undefined;
-      return { statusCode: 429, bodyCode, message, responseHeaders };
+      return { statusCode: 429, bodyCode, message, ...(responseHeaders && { responseHeaders }) };
     }
     case "auth_required":
       return { statusCode: 401, bodyCode: "authentication_error", message: agyError.message };

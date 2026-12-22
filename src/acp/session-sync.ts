@@ -1,8 +1,13 @@
-import { createHash, randomBytes } from "node:crypto";
-import fs from "node:fs/promises";
-import path from "node:path";
-import type { LanguageModelV3Message, LanguageModelV3Prompt } from "@ai-sdk/provider";
-import { AGY_ACP_PROVIDER_ID, MAX_PROMPT_BYTES, agyAcpDataDir } from "./constants";
+import { createHash } from "node:crypto";
+import type {
+  LanguageModelV3FilePart,
+  LanguageModelV3Message,
+  LanguageModelV3Prompt,
+  LanguageModelV3ToolResultOutput,
+  LanguageModelV3ToolResultPart,
+} from "@ai-sdk/provider";
+import type { Effect } from "effect";
+import { AGY_ACP_PROVIDER_ID, MAX_PROMPT_BYTES } from "./constants";
 import type { BridgeToolDef, ToolImage, ToolOutcome } from "./mcp-bridge";
 import { toolSignature } from "./tool-signature";
 import type { AcpContentBlock } from "./process";
@@ -33,77 +38,9 @@ export interface SessionRecord {
 export const SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
 export interface SessionStoreLike {
-  get(id: string): Promise<SessionRecord | undefined>;
-  set(id: string, r: SessionRecord): Promise<void>;
-  delete(id: string): Promise<void>;
-}
-
-export class SessionStore implements SessionStoreLike {
-  readonly filePath: string;
-  private chain: Promise<unknown> = Promise.resolve();
-
-  constructor(filePath: string = path.join(agyAcpDataDir(), "sessions.json")) {
-    this.filePath = filePath;
-  }
-
-  private async load(): Promise<Record<string, SessionRecord>> {
-    try {
-      const parsed: unknown = JSON.parse(await fs.readFile(this.filePath, "utf8"));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, SessionRecord>;
-      }
-    } catch {
-      // missing or corrupt: treated as empty
-    }
-    return {};
-  }
-
-  private async save(data: Record<string, SessionRecord>): Promise<void> {
-    const cutoff = Date.now() - SESSION_MAX_AGE_MS;
-    const kept: Record<string, SessionRecord> = {};
-    for (const [id, r] of Object.entries(data)) {
-      if (typeof r?.updatedAt === "number" && r.updatedAt >= cutoff) kept[id] = r;
-    }
-    const dir = path.dirname(this.filePath);
-    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-    const tmp = path.join(dir, `.sessions-${process.pid}-${randomBytes(6).toString("hex")}.tmp`);
-    try {
-      await fs.writeFile(tmp, JSON.stringify(kept), { mode: 0o600 });
-      await fs.rename(tmp, this.filePath);
-    } catch (err) {
-      await fs.rm(tmp, { force: true });
-      throw err;
-    }
-    await fs.chmod(this.filePath, 0o600);
-  }
-
-  private serialize<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.chain.then(fn, fn);
-    this.chain = run.catch(() => undefined);
-    return run;
-  }
-
-  async get(id: string): Promise<SessionRecord | undefined> {
-    await this.chain;
-    const data = await this.load();
-    return Object.hasOwn(data, id) ? data[id] : undefined;
-  }
-
-  set(id: string, r: SessionRecord): Promise<void> {
-    return this.serialize(async () => {
-      const data = await this.load();
-      data[id] = r;
-      await this.save(data);
-    });
-  }
-
-  delete(id: string): Promise<void> {
-    return this.serialize(async () => {
-      const data = await this.load();
-      delete data[id];
-      await this.save(data);
-    });
-  }
+  get(id: string): Effect.Effect<SessionRecord | undefined, Error>;
+  set(id: string, record: SessionRecord): Effect.Effect<void, Error>;
+  delete(id: string): Effect.Effect<void, Error>;
 }
 
 function toCanonical(v: unknown): unknown {
@@ -158,6 +95,23 @@ export function hashMessage(m: LanguageModelV3Message): string {
   return sha256(canonicalJson({ role: m.role, content: visibleContent(m.content) }));
 }
 
+function matchesPrefix(hashes: string[], messages: LanguageModelV3Message[]): boolean {
+  return hashes.length <= messages.length && hashes.every((hash, i) => {
+    const message = messages[i]!;
+    if (hashMessage(message) === hash) return true;
+    // 1.6.1 hashed the original parts, including reasoning and text boundaries.
+    // A legacy hash can only be recovered from that exact canonical input.
+    return sha256(canonicalJson({ role: message.role, content: message.content })) === hash;
+  });
+}
+
+function matchesHistory(record: SessionRecord, messages: LanguageModelV3Message[], fingerprint: string): boolean {
+  if (record.fingerprint !== fingerprint || !matchesPrefix(record.messageHashes, messages)) return false;
+  if (!record.interrupted || !record.submittedHashes) return true;
+  // agy may have seen a later prompt than the last committed tool step.
+  return record.submittedHashes.length > 0 && matchesPrefix(record.submittedHashes, messages);
+}
+
 function sortTools(tools: BridgeToolDef[]): BridgeToolDef[] {
   return [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
@@ -195,9 +149,7 @@ export function renderToolIndex(tools: BridgeToolDef[]): string {
   ].join("\n");
 }
 
-type Part = { type: string; [k: string]: any };
-
-function fileNote(p: Part): string {
+function fileNote(p: { filename?: string; mediaType: string }): string {
   return `[file omitted: ${p.filename ?? p.mediaType ?? "attachment"}]`;
 }
 
@@ -206,13 +158,13 @@ function base64Of(data: unknown): string {
 }
 
 /** Embedded resources need a URI; agy only uses it as a label when the blob is inline. */
-function attachmentUri(p: Part): string {
+function attachmentUri(p: LanguageModelV3FilePart): string {
   const name = typeof p.filename === "string" && p.filename.trim() !== "" ? p.filename.trim() : "attachment";
   return `file:///attachments/${encodeURIComponent(name)}`;
 }
 
 /** agy 1.5.27+ reads audio inline and video or PDF as embedded resources. */
-function fileBlock(p: Part): AcpContentBlock {
+function fileBlock(p: LanguageModelV3FilePart): AcpContentBlock {
   const mediaType: string = typeof p.mediaType === "string" ? p.mediaType : "";
   const kind = mediaType.startsWith("image/")
     ? "image"
@@ -232,7 +184,7 @@ const TOOL_MEDIA_PREFIX = "Attached media from tool result:";
 
 export function isToolMedia(m: LanguageModelV3Message): boolean {
   if (m.role !== "user") return false;
-  const parts = m.content as Part[];
+  const parts = m.content;
   if (parts.length <= 1) return false;
   const first = parts[0]!;
   if (first.type !== "text" || first.text !== TOOL_MEDIA_PREFIX) return false;
@@ -242,7 +194,7 @@ export function isToolMedia(m: LanguageModelV3Message): boolean {
 function userBlocks(m: LanguageModelV3Message): AcpContentBlock[] {
   if (m.role !== "user") return [];
   const out: AcpContentBlock[] = [];
-  for (const p of m.content as Part[]) {
+  for (const p of m.content) {
     if (p.type === "text") out.push({ type: "text", text: p.text });
     else if (p.type === "file") {
       const block = fileBlock(p);
@@ -256,22 +208,15 @@ function userBlocks(m: LanguageModelV3Message): AcpContentBlock[] {
   return out;
 }
 
-interface ToolResultFlags {
-  toolError?: unknown;
-  toolAborted?: unknown;
-}
-
-function toolResultFlags(part: Part): { failed: boolean; aborted: boolean } {
-  const opts = part.providerOptions;
-  const raw = opts && typeof opts === "object" ? (opts as Record<string, unknown>)[AGY_ACP_PROVIDER_ID] : undefined;
-  const flags = raw && typeof raw === "object" ? (raw as ToolResultFlags) : undefined;
+function toolResultFlags(part: LanguageModelV3ToolResultPart): { failed: boolean; aborted: boolean } {
+  const flags = part.providerOptions?.[AGY_ACP_PROVIDER_ID];
   return {
     failed: flags?.toolError === true,
     aborted: flags?.toolAborted === true,
   };
 }
 
-function toOutcome(output: any, failed = false): ToolOutcome {
+function toOutcome(output: LanguageModelV3ToolResultOutput, failed = false): ToolOutcome {
   switch (output.type) {
     case "text":
       return { text: output.value, isError: failed };
@@ -283,13 +228,17 @@ function toOutcome(output: any, failed = false): ToolOutcome {
       return { text: JSON.stringify(output.value), isError: true };
     case "execution-denied":
       return { text: output.reason ?? "Execution denied", isError: true };
-    default:
-      return contentOutcome(output.value as Part[], failed);
+    case "content":
+      return contentOutcome(output.value, failed);
   }
 }
 
+type ToolContentPart = Extract<LanguageModelV3ToolResultOutput, { type: "content" }>["value"][number];
+// Older tool results can retain the AI SDK's pre-v3 "media" tag in history.
+type LegacyMedia = { type: "media"; mediaType: string; data: string; filename?: string };
+
 /** Keeps inline images for agy; other attachments become short text notes. */
-function contentOutcome(parts: Part[], failed = false): ToolOutcome {
+function contentOutcome(parts: (ToolContentPart | LegacyMedia)[], failed = false): ToolOutcome {
   const lines: string[] = [];
   const images: ToolImage[] = [];
   for (const p of parts) {
@@ -361,8 +310,8 @@ function toEntries(messages: LanguageModelV3Message[]): CheckpointEntry[] {
   for (const m of messages) {
     if (m.role === "system") continue;
     if (m.role === "user") {
-      const body = (m.content as Part[])
-        .map((p) => (p.type === "text" ? p.text : p.type === "file" ? fileNote(p) : `[${p.type}]`))
+      const body = m.content
+        .map((p) => (p.type === "text" ? p.text : fileNote(p)))
         .join("\n");
       if (isToolMedia(m)) {
         entries.push({ kind: "tool", header: "[tool]", body, rawBytes: byteLen(body) });
@@ -371,7 +320,7 @@ function toEntries(messages: LanguageModelV3Message[]): CheckpointEntry[] {
       }
     } else if (m.role === "assistant") {
       const parts: AssistantPart[] = [];
-      for (const p of m.content as Part[]) {
+      for (const p of m.content) {
         if (p.type === "text") parts.push({ kind: "text", text: p.text });
         else if (p.type === "tool-call") {
           parts.push({
@@ -383,7 +332,7 @@ function toEntries(messages: LanguageModelV3Message[]): CheckpointEntry[] {
       }
       if (parts.length > 0) entries.push({ kind: "assistant", parts });
     } else if (m.role === "tool") {
-      for (const p of m.content as Part[]) {
+      for (const p of m.content) {
         if (p.type !== "tool-result") continue;
         const body = toOutcome(p.output).text;
         entries.push({
@@ -553,9 +502,11 @@ function historyBlocks(msgs: LanguageModelV3Message[], maxBytes: number = MAX_PR
 }
 
 function foldToolMedia(outcome: ToolOutcome, media: LanguageModelV3Message): ToolOutcome {
+  if (media.role !== "user") return outcome;
   const extraText: string[] = [];
   const extraImages: ToolImage[] = [];
-  for (const p of (media.content as Part[]).slice(1)) {
+  for (const p of media.content.slice(1)) {
+    if (p.type !== "file") continue;
     const mediaType = typeof p.mediaType === "string" ? p.mediaType : "";
     if (p.data instanceof URL) {
       const label = mediaType.startsWith("image/") ? "image" : mediaType.startsWith("audio/") ? "audio" : "file";
@@ -581,7 +532,7 @@ function toolResultsOf(msgs: LanguageModelV3Message[]) {
   let aborted = false;
   for (const m of msgs) {
     if (m.role !== "tool") continue;
-    for (const p of m.content as Part[]) {
+    for (const p of m.content) {
       if (p.type === "tool-result") {
         const flags = toolResultFlags(p);
         if (flags.aborted) aborted = true;
@@ -597,15 +548,14 @@ export function canResumeSession(
   prompt: LanguageModelV3Prompt,
   fingerprint: string,
 ): boolean {
-  if (!record || record.fingerprint !== fingerprint || record.messageHashes.length === 0) return false;
+  if (!record || record.messageHashes.length === 0) return false;
   const msgs = prompt.filter((m) => m.role !== "system");
   const hashes = record.messageHashes;
-  if (hashes.length > msgs.length || !hashes.every((h, i) => hashMessage(msgs[i]!) === h)) return false;
+  if (!matchesHistory(record, msgs, fingerprint)) return false;
   if (record.interrupted) {
-    const submitted = record.submittedHashes;
-    if (!submitted || submitted.length === 0) return false;
-    if (submitted.length > msgs.length || !submitted.every((h, i) => hashMessage(msgs[i]!) === h)) return false;
-    if (msgs.length <= hashes.length) return false;
+    // A warm process can still send deferred steering from memory. A restart
+    // loses it, so an interruption without submitted hashes requires replay.
+    if (!record.submittedHashes || msgs.length <= hashes.length) return false;
   } else if (record.pendingTurn) {
     if (typeof record.deliveredCount !== "number") return false;
     const startIdx = Math.min(record.deliveredCount, hashes.length);
@@ -625,9 +575,7 @@ export function decideSync(
   if (!record) return { kind: "fresh", blocks: historyBlocks(msgs, maxBytes) };
 
   const hashes = record.messageHashes;
-  const isPrefix =
-    hashes.length <= msgs.length && hashes.every((h, i) => hashMessage(msgs[i]!) === h);
-  if (record.fingerprint !== fingerprint || !isPrefix) {
+  if (!matchesHistory(record, msgs, fingerprint)) {
     return { kind: "changed", blocks: historyBlocks(msgs, maxBytes) };
   }
 
@@ -703,7 +651,7 @@ export function decideForkDelta(
   if (!record || record.interrupted || record.pendingTurn || record.messageHashes.length === 0) return undefined;
   const msgs = prompt.filter((m) => m.role !== "system");
   const hashes = record.messageHashes;
-  if (hashes.length > msgs.length || !hashes.every((h, i) => hashMessage(msgs[i]!) === h)) return undefined;
+  if (!matchesPrefix(hashes, msgs)) return undefined;
   const afterPrefix = msgs.slice(hashes.length);
   let start = 0;
   while (start < afterPrefix.length && afterPrefix[start]!.role === "assistant") start++;

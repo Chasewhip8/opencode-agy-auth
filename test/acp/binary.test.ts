@@ -1,16 +1,21 @@
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { Effect } from "effect";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   compareVersions,
   defaultExec,
-  listAgyModels,
+  listAgyModelsEffect,
   parseAgyModelsOutput,
-  probeAgy,
-  resolveAgyPath,
+  probeAgyEffect,
+  resolveAgyPathEffect,
 } from "../../src/acp/binary";
 import { MODELS_EXEC_TIMEOUT_MS } from "../../src/acp/constants";
+
+const resolveAgyPath = (...args: Parameters<typeof resolveAgyPathEffect>) => Effect.runPromise(resolveAgyPathEffect(...args));
+const probeAgy = (...args: Parameters<typeof probeAgyEffect>) => Effect.runPromise(probeAgyEffect(...args));
+const listAgyModels = (...args: Parameters<typeof listAgyModelsEffect>) => Effect.runPromise(listAgyModelsEffect(...args));
 
 let dir: string;
 beforeEach(async () => {
@@ -338,7 +343,8 @@ describe("listAgyModels", () => {
     const calls: Array<{ file: string; args: string[]; env?: NodeJS.ProcessEnv; timeoutMs?: number }> = [];
     const env = { HOME: "/h" };
     const result = await listAgyModels("/bin/agy", env, async (file, args, opts) => {
-      calls.push({ file, args, env: opts?.env, timeoutMs: opts?.timeoutMs });
+      const { signal: _signal, ...options } = opts ?? {};
+      calls.push({ file, args, ...options });
       return { stdout: MODELS_STDOUT, stderr: "" };
     });
     expect(MODELS_EXEC_TIMEOUT_MS).toBe(30_000);
@@ -365,5 +371,20 @@ describe("listAgyModels", () => {
         throw new Error("boom");
       }),
     ).rejects.toThrow("boom");
+  });
+
+  it("aborts the CLI when discovery is interrupted", async () => {
+    const controller = new AbortController();
+    const started = Promise.withResolvers<AbortSignal>();
+    const discovery = listAgyModelsEffect("/bin/agy", {}, (_file, _args, opts) => {
+      if (!opts?.signal) throw new Error("missing cancellation signal");
+      started.resolve(opts.signal);
+      return new Promise((_, reject) => opts.signal?.addEventListener("abort", () => reject(new Error("aborted"))));
+    });
+    const running = Effect.runPromise(discovery, { signal: controller.signal });
+    const signal = await started.promise;
+    controller.abort();
+    await expect(running).rejects.toThrow();
+    expect(signal.aborted).toBe(true);
   });
 });

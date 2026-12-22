@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { Effect } from "effect";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ExecFn } from "../../src/acp/binary";
 import {
@@ -10,9 +11,9 @@ import {
   AGY_PLUGIN_VERSION,
   agyPluginTemplateDir,
   bridgeLaunchEnv,
-  createAgyPluginInstaller,
-  ensureAgyPlugin,
-  materializeAgyPlugin,
+  createAgyPluginInstaller as installer,
+  ensureAgyPluginEffect,
+  materializeAgyPluginEffect,
   parsePluginListState,
   type AgyPluginStamp,
 } from "../../src/acp/agy-plugin";
@@ -20,6 +21,15 @@ import {
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fakeCli = path.join(here, "..", "fixtures", "fake-agy-cli.mjs");
 const root = path.join(here, "..", "..");
+function createAgyPluginInstaller(options: Parameters<typeof installer>[0]) {
+  const ensure = Effect.runSync(installer(options));
+  return () => Effect.runPromise(ensure);
+}
+const ensureAgyPlugin = (options: Parameters<typeof ensureAgyPluginEffect>[0]) =>
+  Effect.runPromise(ensureAgyPluginEffect(options));
+const materializeAgyPlugin = (options: Parameters<typeof materializeAgyPluginEffect>[0]) =>
+  Effect.runPromise(materializeAgyPluginEffect(options));
+const mode = (file: string) => fs.statSync(file).mode & 0o777;
 
 let tmp: string;
 let statePath: string;
@@ -109,7 +119,7 @@ describe("template", () => {
     const dir = agyPluginTemplateDir();
     const plugin = JSON.parse(fs.readFileSync(path.join(dir, "plugin.json"), "utf8"));
     expect(plugin.name).toBe("opencode-bridge");
-    expect(AGY_PLUGIN_VERSION).toBe("1.2.0");
+    expect(AGY_PLUGIN_VERSION).toBe("1.2.1");
     expect(plugin.version).toBe(AGY_PLUGIN_VERSION);
 
     const primary = parseFrontmatter(fs.readFileSync(path.join(dir, "agents", "opencode.md"), "utf8"));
@@ -146,7 +156,7 @@ describe("template", () => {
 
   it("package_files_include_template", () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-    expect(pkg.files).toContain("agy-plugin/");
+    expect(pkg.files).toContain("agy-plugin");
   });
 });
 
@@ -158,7 +168,8 @@ describe("materializeAgyPlugin", () => {
       nodePath: "/usr/bin/node",
       version: "9.9.9",
     });
-    expect(dir).toBe(path.join(dataDir, "agy-plugin", "9.9.9"));
+    expect(path.dirname(dir)).toBe(path.join(dataDir, "agy-plugin"));
+    expect(path.basename(dir)).toMatch(/^9\.9\.9-/);
     const raw = fs.readFileSync(path.join(dir, "mcp_config.json"), "utf8");
     const cfg = JSON.parse(raw);
     expect(cfg.mcpServers.bridge.command).toBe("/usr/bin/node");
@@ -166,12 +177,12 @@ describe("materializeAgyPlugin", () => {
     expect(Object.keys(cfg.mcpServers.bridge).sort()).toEqual(["args", "command"]);
     const proxy = cfg.mcpServers.bridge.args[0] as string;
     expect(path.isAbsolute(proxy)).toBe(true);
-    expect(proxy.endsWith("bridge-proxy.mjs")).toBe(true);
+    expect(proxy.endsWith("bridge-proxy.mts")).toBe(true);
     expect(fs.existsSync(proxy)).toBe(true);
     expect(fs.existsSync(path.join(dir, "agents", "opencode-side.md"))).toBe(true);
     expect(raw).not.toContain("__NODE_PATH__");
     expect(raw).not.toContain("__PROXY_PATH__");
-    // idempotent
+    // Re-materialization never overwrites a live copy.
     await expect(
       materializeAgyPlugin({
         templateDir: agyPluginTemplateDir(),
@@ -179,7 +190,7 @@ describe("materializeAgyPlugin", () => {
         nodePath: "/usr/bin/node",
         version: "9.9.9",
       }),
-    ).resolves.toBe(dir);
+    ).resolves.not.toBe(dir);
   });
 
   it("materialize_writes_launch_env_only_when_given", async () => {
@@ -190,13 +201,13 @@ describe("materializeAgyPlugin", () => {
       launchEnv: { BUN_BE_BUN: "1" },
       version: "9.9.9",
     });
-    let cfg = JSON.parse(fs.readFileSync(path.join(withEnv, "mcp_config.json"), "utf8"));
+    const cfg = JSON.parse(fs.readFileSync(path.join(withEnv, "mcp_config.json"), "utf8"));
     expect(cfg.mcpServers.bridge.command).toBe("/opt/opencode");
     expect(cfg.mcpServers.bridge.env).toEqual({ BUN_BE_BUN: "1" });
 
-    await materializeAgyPlugin({ templateDir: agyPluginTemplateDir(), dataDir, nodePath: "/usr/bin/node", version: "9.9.9" });
-    cfg = JSON.parse(fs.readFileSync(path.join(withEnv, "mcp_config.json"), "utf8"));
-    expect(cfg.mcpServers.bridge).not.toHaveProperty("env");
+    const without = await materializeAgyPlugin({ templateDir: agyPluginTemplateDir(), dataDir, nodePath: "/usr/bin/node", version: "9.9.9" });
+    expect(JSON.parse(fs.readFileSync(path.join(without, "mcp_config.json"), "utf8")).mcpServers.bridge).not.toHaveProperty("env");
+    expect(JSON.parse(fs.readFileSync(path.join(withEnv, "mcp_config.json"), "utf8"))).toEqual(cfg);
   });
 });
 
@@ -242,6 +253,101 @@ describe("parsePluginListState", () => {
 });
 
 describe("ensureAgyPlugin", () => {
+  it.each(["clean", "partial", "linked"])("installs a private copy from an immutable template (%s)", async (fixture) => {
+    const templateDir = path.join(tmp, "immutable");
+    fs.cpSync(agyPluginTemplateDir(), templateDir, { recursive: true });
+    const files = ["plugin.json", "bridge-proxy.mts", "agents/opencode.md", "agents/opencode-side.md"];
+    const placeholder = path.join(templateDir, "mcp_config.json");
+    const original = fs.readFileSync(placeholder);
+    const old = path.join(dataDir, "agy-plugin", AGY_PLUGIN_VERSION);
+    const sentinel = path.join(dataDir, "unrelated");
+    const readonlyDirs = [templateDir, path.join(templateDir, "agents")];
+    try {
+      for (const name of [...files, "mcp_config.json"]) fs.chmodSync(path.join(templateDir, name), 0o444);
+      for (const dir of readonlyDirs) fs.chmodSync(dir, 0o555);
+      if (fixture !== "clean") {
+        fs.mkdirSync(old, { recursive: true });
+        fs.writeFileSync(sentinel, "preserve", { mode: 0o400 });
+        fs.symlinkSync(sentinel, path.join(old, "other"));
+        if (fixture === "partial") {
+          fs.cpSync(templateDir, old, { recursive: true });
+          readonlyDirs.push(path.join(old, "agents"));
+          // cpSync does not preserve directory permissions on every Node version.
+          fs.chmodSync(path.join(old, "agents"), 0o555);
+        } else {
+          fs.symlinkSync(sentinel, path.join(old, "mcp_config.json"));
+        }
+      }
+      const options = { ...base(), templateDir, launchEnv: { BUN_BE_BUN: "1" } };
+      const { dir, status } = await ensureAgyPlugin(options);
+      expect(status).toBe("installed");
+      expect(mode(dir)).toBe(0o700);
+      expect(mode(path.join(dir, "agents"))).toBe(0o700);
+      expect(mode(stampPath())).toBe(0o600);
+      const config = path.join(dir, "mcp_config.json");
+      expect(mode(config)).toBe(0o600);
+      expect(JSON.parse(fs.readFileSync(config, "utf8")).mcpServers.bridge).toEqual({
+        command: process.execPath,
+        args: [path.join(dir, "bridge-proxy.mts")],
+        env: { BUN_BE_BUN: "1" },
+      });
+      for (const name of files) {
+        expect(fs.readFileSync(path.join(dir, name))).toEqual(fs.readFileSync(path.join(templateDir, name)));
+      }
+      expect(mode(placeholder)).toBe(0o444);
+      expect(fs.readFileSync(placeholder)).toEqual(original);
+      expect(await ensureAgyPlugin(options)).toEqual({ dir, status: "current", version: AGY_PLUGIN_VERSION });
+      expect(log().filter((line) => line.startsWith("plugin install "))).toEqual([`plugin install ${dir}`]);
+      if (fixture !== "clean") {
+        expect(fs.readlinkSync(path.join(old, "other"))).toBe(sentinel);
+        expect(fs.readFileSync(sentinel, "utf8")).toBe("preserve");
+        expect(mode(sentinel)).toBe(0o400);
+      }
+      if (fixture === "linked") expect(fs.readlinkSync(path.join(old, "mcp_config.json"))).toBe(sentinel);
+      if (fixture === "partial") expect(mode(path.join(old, "agents"))).toBe(0o555);
+    } finally {
+      for (const dir of readonlyDirs) fs.chmodSync(dir, 0o700);
+    }
+  });
+
+  it.each(["agy-plugin", "agy-plugin/installed.json"])("refuses a dangling symlink at %s before invoking agy", async (name) => {
+    const link = path.join(dataDir, name);
+    const target = path.join(tmp, "unrelated");
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(target, link);
+    await expect(ensureAgyPlugin(base())).rejects.toThrow(/linked bridge path/);
+    expect(fs.readlinkSync(link)).toBe(target);
+    expect(fs.existsSync(target)).toBe(false);
+    expect(log()).toEqual([]);
+  });
+
+  it("replaces a corrupt hard-linked stamp without changing the unrelated file", async () => {
+    const sentinel = path.join(tmp, "unrelated");
+    fs.writeFileSync(sentinel, "not a stamp", { mode: 0o400 });
+    fs.mkdirSync(path.dirname(stampPath()), { recursive: true });
+    fs.linkSync(sentinel, stampPath());
+    const { dir } = await ensureAgyPlugin(base());
+    expect(JSON.parse(fs.readFileSync(stampPath(), "utf8")).dir).toBe(dir);
+    expect(mode(stampPath())).toBe(0o600);
+    expect(fs.readFileSync(sentinel, "utf8")).toBe("not a stamp");
+    expect(mode(sentinel)).toBe(0o400);
+  });
+
+  it("does not publish a partial copy when a template file is missing", async () => {
+    const templateDir = path.join(tmp, "broken");
+    fs.cpSync(agyPluginTemplateDir(), templateDir, { recursive: true });
+    fs.unlinkSync(path.join(templateDir, "agents", "opencode-side.md"));
+    const previous = await ensureAgyPlugin(base());
+    const stamp = fs.readFileSync(stampPath());
+    const root = path.dirname(stampPath());
+    const before = fs.readdirSync(root);
+    await expect(ensureAgyPlugin({ ...base(), templateDir, nodePath: "/other" })).rejects.toThrow(/opencode-side.md/);
+    expect(fs.readdirSync(root)).toEqual(before);
+    expect(fs.readFileSync(stampPath())).toEqual(stamp);
+    expect(log()).not.toContain("plugin uninstall opencode-bridge");
+    expect(await ensureAgyPlugin(base())).toMatchObject({ status: "current", dir: previous.dir });
+  });
+
   it("installs_once_with_notice", async () => {
     const notes: string[] = [];
     const ensure = createAgyPluginInstaller({ ...base(), notify: (m) => notes.push(m) });
@@ -259,7 +365,8 @@ describe("ensureAgyPlugin", () => {
     const r = await ensureAgyPlugin(base());
     expect(r.status).toBe("installed");
     expect(r.version).toBe(AGY_PLUGIN_VERSION);
-    expect(r.dir).toBe(path.join(dataDir, "agy-plugin", AGY_PLUGIN_VERSION));
+    expect(path.dirname(r.dir)).toBe(path.join(dataDir, "agy-plugin"));
+    expect(path.basename(r.dir).startsWith(`${AGY_PLUGIN_VERSION}-`)).toBe(true);
   });
 
   it("reinstalls_on_stamp_change", async () => {
@@ -311,8 +418,19 @@ describe("ensureAgyPlugin", () => {
     fs.rmSync(logPath, { force: true });
     const r = await ensureAgyPlugin(base());
     expect(r.status).toBe("updated");
-    expect(fs.existsSync(path.join(r.dir, "bridge-proxy.mjs"))).toBe(true);
+    expect(fs.existsSync(path.join(r.dir, "bridge-proxy.mts"))).toBe(true);
     expect(log().some((l) => l.startsWith("plugin install "))).toBe(true);
+  });
+
+  it("replaces an incomplete stamped copy and leaves its other files untouched", async () => {
+    const first = await ensureAgyPlugin(base());
+    fs.unlinkSync(path.join(first.dir, "mcp_config.json"));
+    const second = await ensureAgyPlugin(base());
+    expect(second.status).toBe("updated");
+    expect(second.dir).not.toBe(first.dir);
+    expect(fs.existsSync(path.join(first.dir, "bridge-proxy.mts"))).toBe(true);
+    expect(fs.existsSync(path.join(first.dir, "mcp_config.json"))).toBe(false);
+    expect(mode(path.join(second.dir, "mcp_config.json"))).toBe(0o600);
   });
 
   it("never_touches_other_plugins", async () => {
@@ -338,6 +456,19 @@ describe("ensureAgyPlugin", () => {
     const ensure = createAgyPluginInstaller({ ...base(), notify: () => {} });
     await Promise.all([ensure(), ensure()]);
     expect(log().filter((l) => l.startsWith("plugin install "))).toHaveLength(1);
+  });
+
+  it("serializes separate project registrations sharing agy's global plugin", async () => {
+    const notes: string[] = [];
+    const project = () => createAgyPluginInstaller({ ...base(), notify: (msg) => notes.push(msg) });
+    const first = project();
+    const second = project();
+    await Promise.all([first(), second()]);
+    const stamp = JSON.parse(fs.readFileSync(stampPath(), "utf8"));
+    expect(log()).toEqual(["plugin list", `plugin install ${stamp.dir}`, "plugin list"]);
+    expect(notes).toEqual([AGY_PLUGIN_NOTICE]);
+    await Promise.all([first(), second()]);
+    expect(log()).toHaveLength(3);
   });
 
   it("tolerates_failing_uninstall_and_corrupt_stamp", async () => {

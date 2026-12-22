@@ -84,7 +84,7 @@ const AGY_RATE_LIMIT_LINE =
   /^\s*⚠ ((?:RESOURCE_EXHAUSTED \(code 429\)|NON_RETRYABLE_QUOTA_EXCEEDED|(?:5-hour (?:third-party )?)?[Uu]sage limit reached|(?:(?:[Tt]hird-party|[Ii]ndividual) )?[Qq]uota reached)[^\n]*?)\s*$/;
 
 export class StreamMapper {
-  private open?: { kind: "text" | "reasoning"; id: string };
+  private open: { kind: "text" | "reasoning"; id: string } | undefined;
   private counter = 0;
   private readonly seen = new Set<string>();
   private readonly providerCalls = new Map<string, string>();
@@ -102,7 +102,7 @@ export class StreamMapper {
         const text = update.content?.type === "text" ? update.content.text : undefined;
         if (text !== undefined && AGY_RETRY_LINE.test(text)) return { parts: [] };
         const final = text === undefined ? null : AGY_RATE_LIMIT_LINE.exec(text);
-        if (final) {
+        if (final?.[1]) {
           this.rateLimit = final[1];
           return { parts: [] };
         }

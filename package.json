@@ -1,58 +1,36 @@
 {
-  "name": "@anthonyhaussman/opencode-agy-auth",
+  "name": "@chasewhip8/opencode-agy-auth",
   "version": "1.6.2",
-  "author": "antigravity",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/anthonyhaussman/opencode-agy-auth.git"
-  },
-  "homepage": "https://github.com/anthonyhaussman/opencode-agy-auth#readme",
-  "main": "./dist/index.js",
-  "module": "./dist/index.js",
-  "types": "./dist/index.d.ts",
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "default": "./dist/index.js"
-    }
-  },
-  "files": [
-    "dist",
-    "agy-plugin/",
-    "README.md"
-  ],
-  "keywords": [
-    "opencode",
-    "opencode-plugin",
-    "gemini",
-    "antigravity",
-    "agy",
-    "google-gemini",
-    "ai-coding",
-    "gemini-flash"
-  ],
+  "private": true,
+  "packageManager": "bun@1.4.5",
+  "description": "OpenCode provider for the Antigravity CLI over ACP",
+  "repository": "github:Chasewhip8/opencode-agy-auth",
   "license": "MIT",
   "type": "module",
+  "main": "./dist/index.js",
+  "exports": "./dist/index.js",
+  "files": ["dist", "agy-plugin"],
   "scripts": {
+    "build": "bun build index.ts src/acp/sdk-placeholder.ts --outdir dist --entry-naming '[name].[ext]' --target node --format esm --external effect --external 'effect/*' --external @opencode/plugin --external '@opencode/plugin/*'",
+    "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
-    "build": "tsup && tsc -p tsconfig.build.json",
-    "typecheck": "tsc",
-    "smoke:node-import": "node -e \"import('./dist/index.js').then(() => console.log('ok')).catch((error) => { console.error(error); process.exit(1); })\"",
-    "prepack": "npm run build"
-  },
-  "devDependencies": {
-    "@types/node": "^26.6.12",
-    "@vitest/coverage-v8": "^5.1.2",
-    "tsup": "^9.0.0",
-    "typescript": "^7.1.2",
-    "vitest": "^5.1.2"
+    "smoke:opencode": "node test/smoke-opencode.mjs",
+    "smoke:node-import": "node -e \"import('./dist/index.js').then(({default:p}) => { if (p.id !== 'google-agy' || typeof p.effect !== 'function') throw new Error('Invalid plugin') })\""
   },
   "dependencies": {
-    "@ai-sdk/provider": "4.0.43",
-    "@modelcontextprotocol/sdk": "^1.32.3",
-    "ajv": "^8.20.0"
+    "@ai-sdk/provider": "3.0.19",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "@opencode/plugin": "2.6.6",
+    "@opencode/schema": "2.6.6",
+    "ajv": "8.20.0",
+    "effect": "4.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "@vitest/coverage-v8": "5.1.2",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
   }
 }

@@ -1,36 +1,17 @@
 import { createHash } from "node:crypto";
-import type {
-  OpenCodeV2AuthMethod,
-  OpenCodeV2ExternalMethod,
-  OpenCodeV2PluginContext,
-  OpenCodeV2Registration,
-} from "./types";
-import type { AgyProbe } from "./binary";
+import type { Plugin } from "@opencode/plugin/effect";
+import type { IntegrationMethodRegistration } from "@opencode/plugin/effect/integration";
+import { Effect } from "effect";
 import { AGY_ACP_PROVIDER_ID } from "./constants";
-import { classifyAgyError } from "./errors";
 import type { AgyAuthMethod } from "./process";
-import { AGY_ACP_PROVIDER_NAME, isRegistration } from "./register-catalog";
-
-export type AgyAcpStatus =
-  | { status: "checking" }
-  | { status: "missing"; message: string }
-  | { status: "failed"; message: string }
-  | { status: "needs_auth"; message: string }
-  | { status: "ready"; version: string };
-
-export interface AgyAcpAuthMethodRegistration {
-  integrationID: string;
-  method: OpenCodeV2AuthMethod;
-}
-
-const EXTERNAL_IDS: ReadonlySet<string> = new Set(["oauth-personal", "oauth-business", "agent-platform"]);
+import { AGY_ACP_PROVIDER_NAME } from "./register-catalog";
 
 function externalMethod(
-  id: string,
+  id: Exclude<AgyAuthMethod, "gemini-api-key">,
   label: string,
   title: string,
   description: string,
-): { integrationID: string; method: OpenCodeV2ExternalMethod } {
+) {
   return {
     integrationID: AGY_ACP_PROVIDER_ID,
     method: {
@@ -39,7 +20,7 @@ function externalMethod(
       label,
       form: [{ key: "confirmed", type: "boolean", title, description, default: true }],
     },
-  };
+  } as const satisfies IntegrationMethodRegistration;
 }
 
 /**
@@ -50,7 +31,7 @@ function externalMethod(
  * and closes stdin, so it cannot run interactive CLI sign-in. The API key is
  * stored by OpenCode (method type `key`).
  */
-export const AGY_ACP_AUTH_METHODS: AgyAcpAuthMethodRegistration[] = [
+export const AGY_ACP_AUTH_METHODS = [
   externalMethod(
     "oauth-personal",
     "Google login (personal account, via agy)",
@@ -70,17 +51,16 @@ export const AGY_ACP_AUTH_METHODS: AgyAcpAuthMethodRegistration[] = [
     "Use Application Default Credentials",
     'Run "gcloud auth application-default login" (or set GOOGLE_APPLICATION_CREDENTIALS) and configure the Google Cloud project for agy, then confirm here. Nothing is stored by OpenCode.',
   ),
-];
+] as const satisfies readonly IntegrationMethodRegistration[];
 
-export async function registerIntegration(ctx: OpenCodeV2PluginContext): Promise<OpenCodeV2Registration | undefined> {
-  const handle = await (ctx.integration as any)?.transform?.((editor: any) => {
-    editor?.update?.(AGY_ACP_PROVIDER_ID, (integration: any) => {
+export const registerIntegration = Effect.fn("agy.registerIntegration")(function* (ctx: Plugin.Context) {
+  yield* ctx.integration.transform((editor) => {
+    editor.update(AGY_ACP_PROVIDER_ID, (integration) => {
       integration.name = AGY_ACP_PROVIDER_NAME;
     });
-    for (const registration of AGY_ACP_AUTH_METHODS) editor?.method?.update?.(registration);
+    for (const registration of AGY_ACP_AUTH_METHODS) editor.method.update(registration);
   });
-  return isRegistration(handle) ? handle : undefined;
-}
+});
 
 export interface ResolvedAuth {
   /**
@@ -88,60 +68,45 @@ export interface ResolvedAuth {
    * switch. Holds a truncated SHA-256 of an API key, never the key itself.
    */
   identity: string;
-  connection: unknown;
+  connection: Effect.Success<ReturnType<Plugin.Context["integration"]["connection"]["active"]>>;
   method: AgyAuthMethod;
   apiKey?: string;
 }
 
-/** Reads the active OpenCode connection. No connection means agy's own Google login. */
-export async function resolveAuth(ctx: OpenCodeV2PluginContext): Promise<ResolvedAuth> {
-  const api = ctx.integration?.connection;
-  let connection: any;
-  let credential: any;
-  try {
-    connection = await api?.active?.(AGY_ACP_PROVIDER_ID);
-    if (connection) credential = await api?.resolve?.(connection);
-  } catch {
-    connection = undefined;
-    credential = undefined;
-  }
-  const identity = connection ? `${connection.type}:${connection.id ?? connection.name}` : "none";
-  if (credential?.type === "key" && typeof credential.key === "string") {
+function unavailable() {
+  return new Error("Cannot resolve the selected Antigravity credential. Reconnect google-agy-acp in OpenCode.");
+}
+
+/** Only an explicitly disconnected host may fall back to agy's own login. */
+export const resolveAuth = Effect.fn("agy.resolveAuth")(function* (
+  ctx: Plugin.Context,
+): Effect.fn.Return<ResolvedAuth, Error> {
+  const api = ctx.integration.connection;
+  const connection = yield* api.active(AGY_ACP_PROVIDER_ID);
+  if (connection === undefined) return { identity: "none", connection: undefined, method: "oauth-personal" };
+  const credential = yield* api.resolve(connection).pipe(Effect.mapError(unavailable));
+  const identity = connection.type === "credential" ? `credential:${connection.id}` : `env:${connection.name}`;
+  const kind = connection.type === "credential" ? connection.method : "key";
+  if (kind === "key" && credential?.type === "key" && credential.key?.trim()) {
     const keyId = createHash("sha256").update(credential.key).digest("hex").slice(0, 16);
     return { identity: `${identity}#key:${keyId}`, connection, method: "gemini-api-key", apiKey: credential.key };
   }
-  if (credential?.type === "external" && EXTERNAL_IDS.has(credential.methodID)) {
-    return { identity, connection, method: credential.methodID as AgyAuthMethod };
+  if (kind === "external" && credential?.type === "external") {
+    for (const { method } of AGY_ACP_AUTH_METHODS) {
+      if (method.type === "external" && method.id === credential.methodID) {
+        return { identity, connection, method: method.id };
+      }
+    }
   }
-  return { identity, connection, method: "oauth-personal" };
-}
+  return yield* Effect.fail(unavailable());
+}, Effect.catchDefect(() => Effect.fail(unavailable())));
 
-export function statusFromProbe(probe: AgyProbe): AgyAcpStatus {
-  switch (probe.status) {
-    case "ready":
-      return { status: "ready", version: probe.version };
-    case "missing":
-      return { status: "missing", message: classifyAgyError(probe).message };
-    case "too_old":
-      return { status: "failed", message: classifyAgyError(probe).message };
-    default:
-      return { status: "failed", message: `agy CLI check failed (${probe.path}): ${probe.error}` };
-  }
-}
-
-/** Mirrors a status into OpenCode's connection status (only `needs_auth` exists there). */
-export async function publishStatus(ctx: OpenCodeV2PluginContext, status: AgyAcpStatus): Promise<void> {
-  const api = ctx.integration?.connection;
-  if (!api?.status || !api.active) return;
-  try {
-    const connection = await api.active(AGY_ACP_PROVIDER_ID);
-    if (!connection) return;
-    await api.status({
-      integrationID: AGY_ACP_PROVIDER_ID,
-      connection,
-      status: status.status === "needs_auth" ? { status: "needs_auth", message: status.message } : undefined,
-    });
-  } catch {
-    // Status display is best-effort.
-  }
+/** Report to the connection used by the turn, never whichever account is active now. */
+export function publishStatus(ctx: Plugin.Context, connection: ResolvedAuth["connection"], failure: string | undefined) {
+  if (!connection) return Effect.void;
+  return ctx.integration.connection.status({
+    integrationID: AGY_ACP_PROVIDER_ID,
+    connection,
+    status: failure ? { status: "needs_auth", message: failure } : undefined,
+  }).pipe(Effect.ignoreCause);
 }

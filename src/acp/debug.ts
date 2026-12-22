@@ -20,7 +20,10 @@ export function createAgyDebugLog(
 ): AgyDebugLog | undefined {
   if (env[AGY_ACP_DEBUG_ENV] !== "1") return undefined;
   const file = env[AGY_ACP_DEBUG_FILE_ENV] || path.join(agyAcpDataDir(env), "debug.log");
-  const hidden = secrets.filter((s): s is string => typeof s === "string" && s.length > 0);
+  // RPC traces contain JSON-escaped values. Match longer credentials first so
+  // redacting a shared prefix cannot expose the rest of a credential.
+  const values = secrets.flatMap((s) => s ? [s, JSON.stringify(s).slice(1, -1)] : []);
+  const hidden = [...new Set(values)].sort((a, b) => b.length - a.length);
   return (event, detail) => {
     try {
       let line = detail === undefined ? event : `${event} ${detail}`;

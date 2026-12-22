@@ -1,31 +1,34 @@
-import { chmod, cp, mkdir, readFile, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { constants, existsSync } from "node:fs";
+import { copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { defaultExec, type ExecFn } from "./binary";
+import { Clock, Duration, Effect, Exit, Predicate, Schema, Semaphore } from "effect";
+import { defaultExec, execAgy, type ExecFn } from "./binary";
 import { AGY_PLUGIN_NAME, agyAcpDataDir } from "./constants";
 
 /** Bump whenever any file under agy-plugin/ changes (must equal plugin.json version). */
-export const AGY_PLUGIN_VERSION = "1.2.0";
+export const AGY_PLUGIN_VERSION = "1.2.1";
 
 export const AGY_PLUGIN_NOTICE =
   'google-agy-acp installed the agy plugin "opencode-bridge" into agy\'s global plugins (~/.gemini/config/plugins/) so agy can call OpenCode tools. Remove it with: agy plugin uninstall opencode-bridge';
 
-export interface AgyPluginStamp {
-  version: string;
-  nodePath: string;
-  dir: string;
-  installedAt: number;
-  /** Extra env for the bridge process (BUN_BE_BUN under compiled OpenCode). */
-  launchEnv?: Record<string, string>;
-}
+const Stamp = Schema.Struct({
+  version: Schema.String,
+  nodePath: Schema.String,
+  dir: Schema.String,
+  installedAt: Schema.Number,
+  launchEnv: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
+});
+export type AgyPluginStamp = typeof Stamp.Type;
+const decodeStamp = Schema.decodeEffect(Schema.fromJsonString(Stamp));
 
 /**
  * Compiled OpenCode is a bun binary: running it with a script path starts
  * OpenCode itself unless BUN_BE_BUN=1 makes it behave as plain bun.
  */
 export function bridgeLaunchEnv(
-  versions: { bun?: string } = process.versions as { bun?: string },
+  versions: { node?: string; bun?: string } = process.versions,
 ): Record<string, string> | undefined {
   return versions.bun ? { BUN_BE_BUN: "1" } : undefined;
 }
@@ -62,145 +65,157 @@ export function agyPluginTemplateDir(): string {
   throw new Error("agy-plugin template directory not found");
 }
 
-export async function materializeAgyPlugin(o: {
+function fileIO<A>(run: () => Promise<A>) {
+  return Effect.tryPromise({ try: run, catch: (error) => error instanceof Error ? error : new Error(String(error)) });
+}
+
+const bridgePath = Effect.fnUntraced(function* (file: string) {
+  const info = yield* fileIO(() => lstat(file)).pipe(
+    Effect.catchIf((error) => "code" in error && error.code === "ENOENT", () => Effect.succeed(undefined)),
+  );
+  if (info?.isSymbolicLink()) return yield* Effect.fail(new Error(`Refusing linked bridge path: ${file}`));
+  return info;
+});
+
+const proxy = "bridge-proxy.mts";
+const templateFiles = ["plugin.json", proxy, "agents/opencode.md", "agents/opencode-side.md"];
+const privateFile = { mode: 0o600, flag: "wx" };
+
+/** Publish a complete private copy. Never overwrite the template or repair an old copy in place. */
+export const materializeAgyPluginEffect = Effect.fn("materializeAgyPlugin")(function* (o: {
   templateDir: string;
   dataDir: string;
   nodePath: string;
   version: string;
   launchEnv?: Record<string, string>;
-}): Promise<string> {
-  const dir = path.join(o.dataDir, "agy-plugin", o.version);
-  await mkdir(dir, { recursive: true });
-  await cp(o.templateDir, dir, { recursive: true, force: true });
+}) {
+  const root = path.resolve(o.dataDir, "agy-plugin");
+  if (path.basename(o.version) !== o.version) return yield* Effect.fail(new Error("Invalid bridge version"));
+  yield* bridgePath(root);
+  yield* fileIO(() => mkdir(root, { recursive: true, mode: 0o700 }));
+  const dir = path.join(root, `${o.version}-${randomUUID()}`);
+  const staging = yield* Effect.acquireRelease(
+    fileIO(() => mkdtemp(path.join(root, ".staging-"))),
+    (owned, exit) => Exit.isFailure(exit)
+      ? Effect.ignore(fileIO(() => rm(owned, { recursive: true, force: true })))
+      : Effect.void,
+  );
+  yield* fileIO(() => mkdir(path.join(staging, "agents"), { mode: 0o700 }));
+  // Copy only the shipped files. In particular, don't copy the read-only placeholder config.
+  yield* bridgePath(path.join(o.templateDir, "agents"));
+  for (const name of templateFiles) {
+    const src = path.join(o.templateDir, name);
+    yield* bridgePath(src);
+    yield* fileIO(() => copyFile(src, path.join(staging, name), constants.COPYFILE_EXCL));
+  }
   const config = {
     mcpServers: {
       bridge: {
         command: o.nodePath,
-        args: [path.join(dir, "bridge-proxy.mjs")],
+        args: [path.join(dir, proxy)],
         ...(o.launchEnv ? { env: o.launchEnv } : {}),
       },
     },
   };
-  await writeFile(path.join(dir, "mcp_config.json"), `${JSON.stringify(config, null, 2)}\n`);
+  yield* fileIO(() => writeFile(path.join(staging, "mcp_config.json"), `${JSON.stringify(config, null, 2)}\n`, privateFile));
+  yield* fileIO(() => rename(staging, dir));
   return dir;
-}
+}, Effect.scoped);
 
-async function readStamp(file: string): Promise<AgyPluginStamp | null> {
-  try {
-    const parsed = JSON.parse(await readFile(file, "utf8")) as AgyPluginStamp;
-    return typeof parsed?.version === "string" && typeof parsed.nodePath === "string"
-      ? parsed
-      : null;
-  } catch {
-    return null;
+const isMaterialized = Effect.fnUntraced(function* (root: string, dir: string) {
+  if (path.dirname(dir) !== root || !path.basename(dir).startsWith(`${AGY_PLUGIN_VERSION}-`)) return false;
+  if (!(yield* bridgePath(dir))?.isDirectory()) return false;
+  if (!(yield* bridgePath(path.join(dir, "agents")))?.isDirectory()) return false;
+  for (const name of [...templateFiles, "mcp_config.json"]) {
+    if (!(yield* bridgePath(path.join(dir, name)))?.isFile()) return false;
   }
-}
+  return true;
+});
 
 function errorText(error: unknown): string {
-  const stderr = (error as { stderr?: unknown })?.stderr;
+  const stderr = Predicate.hasProperty(error, "stderr") ? error.stderr : undefined;
   if (typeof stderr === "string" && stderr.trim()) return stderr.trim();
   return error instanceof Error ? error.message : String(error);
 }
 
-export async function ensureAgyPlugin(o: {
+interface InstallerOptions {
   agyPath: string;
   templateDir?: string;
   dataDir?: string;
   nodePath?: string;
   launchEnv?: Record<string, string>;
   exec?: ExecFn;
-}): Promise<{ status: AgyPluginStatus; dir: string; version: string }> {
+}
+
+// agy has one global plugin registry, even when OpenCode registers several projects.
+const installs = Semaphore.makeUnsafe(1);
+
+export const ensureAgyPluginEffect = Effect.fn("ensureAgyPlugin")(function* (
+  o: InstallerOptions,
+): Effect.fn.Return<{ status: AgyPluginStatus; dir: string; version: string }, Error> {
   const dataDir = o.dataDir ?? agyAcpDataDir();
   const nodePath = o.nodePath ?? process.execPath;
   const launchEnv = o.launchEnv ?? bridgeLaunchEnv();
-  const exec = o.exec ?? defaultExec;
+  const plugin = (...args: string[]) => execAgy(o.exec ?? defaultExec, o.agyPath, ["plugin", ...args]);
   const version = AGY_PLUGIN_VERSION;
-  const stampFile = path.join(dataDir, "agy-plugin", "installed.json");
-  const stamp = await readStamp(stampFile);
-
-  let pluginState: "enabled" | "disabled" | "missing" = "missing";
-  try {
-    const { stdout } = await exec(o.agyPath, ["plugin", "list"]);
-    pluginState = parsePluginListState(stdout, AGY_PLUGIN_NAME);
-  } catch {
-    pluginState = "missing";
-  }
-
-  const listed = pluginState !== "missing";
-  const materialized = typeof stamp?.dir === "string" && existsSync(path.join(stamp.dir, "bridge-proxy.mjs"));
-  const upToDate = Boolean(
-    stamp &&
-      stamp.version === version &&
-      stamp.nodePath === nodePath &&
-      sameEnv(stamp.launchEnv, launchEnv) &&
-      materialized,
+  const root = path.resolve(dataDir, "agy-plugin");
+  const stampFile = path.join(root, "installed.json");
+  yield* bridgePath(root);
+  const stampInfo = yield* bridgePath(stampFile);
+  const stamp = stampInfo?.isFile()
+    ? yield* fileIO(() => readFile(stampFile, "utf8")).pipe(Effect.flatMap(decodeStamp), Effect.orElseSucceed(() => null))
+    : null;
+  const pluginState = yield* plugin("list").pipe(
+    Effect.map(({ stdout }) => parsePluginListState(stdout)),
+    Effect.orElseSucceed(() => "missing" as const),
   );
-  if (upToDate && pluginState === "enabled") {
-    return { status: "current", dir: stamp!.dir, version };
-  }
-  if (upToDate && pluginState === "disabled") {
-    try {
-      await exec(o.agyPath, ["plugin", "enable", AGY_PLUGIN_NAME]);
-      return { status: "updated", dir: stamp!.dir, version };
-    } catch {
-      // Fall through to materialize + uninstall + reinstall.
+  const listed = pluginState !== "missing";
+  const stale = stamp !== null && (stamp.version !== version || stamp.nodePath !== nodePath || !sameEnv(stamp.launchEnv, launchEnv));
+  if (stamp && listed && !stale && (yield* isMaterialized(root, stamp.dir))) {
+    if (pluginState === "enabled") return { status: "current", dir: stamp.dir, version };
+    if (yield* Effect.isSuccess(plugin("enable", AGY_PLUGIN_NAME))) {
+      return { status: "updated", dir: stamp.dir, version };
     }
   }
 
-  const dir = await materializeAgyPlugin({
-    templateDir: o.templateDir ?? agyPluginTemplateDir(),
+  const templateDir = o.templateDir ?? (yield* Effect.try({ try: agyPluginTemplateDir, catch: (e) => new Error(errorText(e)) }));
+  const dir = yield* materializeAgyPluginEffect({
+    templateDir,
     dataDir,
     nodePath,
     version,
     ...(launchEnv ? { launchEnv } : {}),
   });
 
-  if (stamp || listed) {
-    try {
-      await exec(o.agyPath, ["plugin", "uninstall", AGY_PLUGIN_NAME]);
-    } catch {
-      // Ignored: install below surfaces any real problem.
-    }
-  }
-
-  try {
-    await exec(o.agyPath, ["plugin", "install", dir]);
-  } catch (error) {
-    throw new Error(
+  if (stamp || listed) yield* Effect.ignore(plugin("uninstall", AGY_PLUGIN_NAME));
+  // Keep a complete copy on CLI failure so the manual recovery command works.
+  yield* plugin("install", dir).pipe(
+    Effect.mapError((error) => new Error(
       `Failed to install the agy plugin: ${errorText(error)}. Install it manually with: agy plugin install ${dir}`,
-    );
-  }
+    )),
+  );
 
   const next: AgyPluginStamp = {
     version,
     nodePath,
     dir,
-    installedAt: Date.now(),
+    installedAt: yield* Clock.currentTimeMillis,
     ...(launchEnv ? { launchEnv } : {}),
   };
-  await mkdir(path.dirname(stampFile), { recursive: true });
-  await writeFile(stampFile, JSON.stringify(next), { mode: 0o600 });
-  await chmod(stampFile, 0o600);
-  const stale = stamp !== null && (stamp.version !== version || stamp.nodePath !== nodePath || !sameEnv(stamp.launchEnv, launchEnv));
+  const pending = path.join(dir, "installed.json");
+  yield* fileIO(() => writeFile(pending, JSON.stringify(next), privateFile));
+  yield* bridgePath(stampFile);
+  yield* fileIO(() => rename(pending, stampFile));
   return { status: stale || listed ? "updated" : "installed", dir, version };
-}
+}, Effect.uninterruptible, (effect) => installs.withPermit(effect));
 
 export function createAgyPluginInstaller(
-  o: Parameters<typeof ensureAgyPlugin>[0] & { notify: (msg: string) => void },
-): () => Promise<void> {
-  let pending: Promise<void> | undefined;
-  return () => {
-    if (!pending) {
-      pending = ensureAgyPlugin(o).then(
-        (result) => {
-          if (result.status !== "current") o.notify(AGY_PLUGIN_NOTICE);
-        },
-        (error) => {
-          pending = undefined;
-          throw error;
-        },
-      );
-    }
-    return pending;
-  };
+  o: InstallerOptions & { notify: (msg: string) => void },
+): Effect.Effect<Effect.Effect<void, Error>> {
+  return ensureAgyPluginEffect(o).pipe(
+    Effect.map(({ status }) => {
+      if (status !== "current") o.notify(AGY_PLUGIN_NOTICE);
+    }),
+    Effect.cachedWithTTL((exit) => Exit.isSuccess(exit) ? Duration.infinity : 0),
+  );
 }

@@ -8,6 +8,7 @@ import type {
   LanguageModelV3Usage,
   SharedV3Warning,
 } from "@ai-sdk/provider";
+import { Cause, Effect, Exit, Fiber, Option } from "effect";
 import {
   AGY_ACP_PROVIDER_ID,
   CANCEL_SETTLE_TIMEOUT_MS,
@@ -17,11 +18,12 @@ import {
   SIDE_POOL_KEY,
 } from "./constants";
 import { AgyAcpError, toAgyError, toStreamError } from "./errors";
-import { LiveSession, type AgyAcpDeps, type AgyAuth, type LiveTurn } from "./live-session";
+import { LiveSession, type AgyAcpDeps, type AgyAuth, type LiveTurn, type ReportContextLimit } from "./live-session";
 import type { BridgeToolDef, ToolOutcome } from "./mcp-bridge";
+import { previousModelSystems, type CatalogModel } from "./model-variants";
 import type { AcpContentBlock, PromptResult } from "./process";
 import { JsonRpcError } from "./rpc";
-import { lockSession, waitBounded } from "./session-lock";
+import { takeSession } from "./session-lock";
 import {
   canResumeSession,
   decideForkDelta,
@@ -39,9 +41,15 @@ export type { AgyAcpDeps } from "./live-session";
 export { LiveSession, LiveTurn } from "./live-session";
 
 type Part = LanguageModelV3StreamPart;
+
+/** The pool shares one pending startup across callers; interruption only stops waiting. */
+function poolOperation<A>(run: () => Promise<A>): Effect.Effect<A, Error> {
+  return Effect.tryPromise({ try: run, catch: (error) => error instanceof Error ? error : toAgyError(error) });
+}
+
 type StepOutcome =
   | { kind: "tool-calls" }
-  | { kind: "settled" }
+  | { kind: "settled"; exit: Exit.Exit<PromptResult, Error> }
   | { kind: "violation"; toolName: string }
   | { kind: "aborted" }
   | { kind: "detached" };
@@ -76,7 +84,7 @@ const STOP: LanguageModelV3FinishReason = { unified: "stop", raw: undefined };
 class Out {
   closed = false;
   /** Wakes a waiting consumer loop when the reader cancels the stream. */
-  onCancel?: () => void;
+  onCancel: (() => void) | undefined;
   constructor(private readonly controller: ReadableStreamDefaultController<Part>) {}
   emit(...parts: Part[]): void {
     if (this.closed) return;
@@ -144,7 +152,11 @@ function prepareCall(o: LanguageModelV3CallOptions): { warnings: SharedV3Warning
   if (o.toolChoice?.type !== "none") {
     for (const tool of o.tools ?? []) {
       if (tool.type === "function") {
-        tools.push({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema as BridgeToolDef["inputSchema"] });
+        tools.push({
+          name: tool.name,
+          ...(tool.description !== undefined ? { description: tool.description } : {}),
+          inputSchema: tool.inputSchema as BridgeToolDef["inputSchema"],
+        });
       } else {
         warnings.push({ type: "unsupported", feature: `provider-defined tool ${tool.name}` });
       }
@@ -152,7 +164,7 @@ function prepareCall(o: LanguageModelV3CallOptions): { warnings: SharedV3Warning
   }
   const system = o.prompt
     .filter((m) => m.role === "system")
-    .map((m) => m.content as string)
+    .map((m) => m.content)
     .join("\n\n");
   // Side calls (title, summary, compaction, generate...) run in a throwaway agy session so
   // they never touch the stored conversation of the primary session.
@@ -203,6 +215,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
   constructor(
     readonly modelId: string,
     private readonly deps: AgyAcpDeps,
+    private readonly catalogModel?: CatalogModel,
   ) {}
 
   async doStream(o: LanguageModelV3CallOptions): Promise<{ stream: ReadableStream<Part> }> {
@@ -211,11 +224,27 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     const stream = new ReadableStream<Part>({
       start: (controller) => {
         out = new Out(controller);
-        void this.run(o, warnings, ctx, out);
+        out.emit({ type: "stream-start", warnings });
+        if (o.abortSignal?.aborted) {
+          out.error(o.abortSignal.reason);
+          out.close();
+          return;
+        }
+        Effect.runCallback(this.run(o, ctx, out), {
+          signal: o.abortSignal,
+          onExit: (exit) => {
+            if (Exit.isFailure(exit)) {
+              out.error(Cause.hasInterruptsOnly(exit.cause)
+                ? o.abortSignal?.reason
+                : toStreamError(Cause.squash(exit.cause), this.deps.now?.()));
+            }
+            out.close();
+          },
+        });
       },
       cancel: () => {
         out.closed = true;
-        // The lock stays held until runSession settles (its finally releases it).
+        // Reader cancellation detaches; only an abort signal interrupts the step.
         out.onCancel?.();
       },
     });
@@ -277,69 +306,58 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     };
   }
 
-  private async resolveSessionCwd(sessionID: string): Promise<string> {
+  private resolveSessionCwd(sessionID: string) {
     const { resolveCwd, cwd, log } = this.deps;
-    if (!resolveCwd) return cwd;
-    try {
-      const resolved = await resolveCwd(sessionID);
-      return resolved || cwd;
-    } catch (error) {
-      log("warn", `agy-acp: could not resolve session cwd: ${error instanceof Error ? error.message : String(error)}`);
-      return cwd;
-    }
+    if (!resolveCwd) return Effect.succeed(cwd);
+    return resolveCwd(sessionID).pipe(
+      Effect.map((resolved) => resolved || cwd),
+      Effect.catch((error) => Effect.sync(() => {
+        log("warn", `agy-acp: could not resolve session cwd: ${error.message}`);
+        return cwd;
+      })),
+    );
   }
 
-  private async ensureModelBounded(
-    live: LiveSession,
-    abortSignal: AbortSignal | undefined,
-    out: Out,
-  ): Promise<boolean> {
-    const switching = live.ensureModel(this.modelId);
-    const waited = await waitBounded(switching, abortSignal);
-    if (waited.kind !== "done") {
-      void switching.catch(() => {});
-      out.error(abortSignal!.reason);
-      return false;
-    }
-    return true;
+  private run(o: LanguageModelV3CallOptions, ctx: CallContext, out: Out) {
+    return Effect.scoped(Effect.gen({ self: this }, function* () {
+      yield* takeSession(this.deps.pool, ctx.key ?? SIDE_POOL_KEY);
+      const auth = yield* this.deps.auth();
+      if (o.abortSignal?.aborted) return yield* Effect.interrupt;
+      if (ctx.key === undefined) yield* this.runSideCall(o, ctx, auth, out);
+      else yield* this.runLocked(o, ctx, ctx.key, auth, out);
+    }));
   }
 
-  private async run(o: LanguageModelV3CallOptions, warnings: SharedV3Warning[], ctx: CallContext, out: Out) {
-    out.emit({ type: "stream-start", warnings });
-    try {
-      if (o.abortSignal?.aborted) {
-        out.error(o.abortSignal.reason);
-      } else if (ctx.key === undefined) {
-        await this.runSideCall(o, ctx, out);
-      } else {
-        await this.runSession(o, ctx, ctx.key, out);
-      }
-    } catch (error) {
-      out.error(toStreamError(error, this.deps.now?.()));
+  private previousPrefix(ctx: CallContext, auth: AgyAuth, cwd: string, fingerprint: string) {
+    if (!this.catalogModel) return;
+    for (const system of previousModelSystems(ctx.system, this.catalogModel)) {
+      if (fingerprintOf(system, ctx.tools, auth, cwd) === fingerprint) return { system, fingerprint };
     }
-    out.close();
+    return undefined;
   }
 
-  private async runSession(o: LanguageModelV3CallOptions, ctx: CallContext, key: string, out: Out) {
-    const release = await lockSession(this.deps.pool, key, o.abortSignal);
-    if (!release) {
-      out.error(o.abortSignal!.reason);
-      return;
-    }
-    try {
-      await this.runLocked(o, ctx, key, out);
-    } finally {
-      release();
-    }
+  private contextReporter(auth: AgyAuth): ReportContextLimit {
+    const { onContextLimit } = this.deps;
+    return (modelId, size) => onContextLimit?.(modelId, size, auth);
   }
 
-  private async runLocked(o: LanguageModelV3CallOptions, ctx: CallContext, key: string, out: Out) {
+  private busy<A, E>(live: LiveSession, work: Effect.Effect<A, E>) {
+    return Effect.acquireUseRelease(
+      Effect.sync(() => { live.busy = true; }),
+      () => work,
+      () => Effect.sync(() => { live.busy = false; }),
+    );
+  }
+
+  private readonly runLocked = Effect.fnUntraced(function* (
+    this: AgyAcpLanguageModel, o: LanguageModelV3CallOptions, ctx: CallContext, key: string, auth: AgyAuth, out: Out,
+  ) {
     const { deps } = this;
-    const auth = await deps.auth();
-    const cwd = await this.resolveSessionCwd(key);
-    const fingerprint = fingerprintOf(ctx.system, ctx.tools, auth, cwd);
+    const report = this.contextReporter(auth);
+    const cwd = yield* this.resolveSessionCwd(key);
+    const current = { system: ctx.system, fingerprint: fingerprintOf(ctx.system, ctx.tools, auth, cwd) };
     for (;;) {
-      if (deps.pool.get(key)?.dead) await deps.pool.release(key);
+      if (deps.pool.get(key)?.dead) yield* poolOperation(() => deps.pool.release(key));
       // Keep a parked tool turn on its existing process across instruction/tool changes
       // until it settles; auth/cwd changes or zero-tool steps still respawn immediately.
       const parked = deps.pool.get(key);
@@ -348,7 +366,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         !parked.dead &&
         parked.turn &&
         ctx.tools.length > 0 &&
-        parked.config.fingerprint !== fingerprint &&
+        parked.fingerprint !== current.fingerprint &&
         parked.config.auth.method === auth.method &&
         parked.config.auth.identity === auth.identity &&
         parked.config.session.cwd === cwd
@@ -359,77 +377,60 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
           !decision.aborted &&
           decision.toolResults.some((r) => parked.pending.has(r.toolCallId))
         ) {
-          if (o.abortSignal?.aborted) {
-            out.error(o.abortSignal.reason);
-            return;
-          }
-          parked.busy = true;
-          try {
+          yield* this.busy(parked, Effect.gen({ self: this }, function* () {
             parked.bridge?.setActiveTools(new Set(ctx.tools.map((t) => t.name)));
             this.resolveToolResults(parked, decision);
-            await this.step(o, parked, decision.blocks, out);
-          } finally {
-            parked.busy = false;
-          }
+            yield* this.step(o, parked, decision.blocks, out, report);
+          }));
           return;
         }
       }
+      const record = yield* deps.store.get(key);
+      const source = ctx.forkSourceKey;
+      const parent = !record && source && !deps.pool.get(source)?.turn
+        ? yield* deps.store.get(source) : undefined;
+      // A model rename alone can preserve the cache. Reconstruct the entire old
+      // fingerprint, then require the same history checks as a normal resume/fork.
+      const saved = (record ?? parent)?.fingerprint;
+      const previous = saved && saved !== current.fingerprint ? this.previousPrefix(ctx, auth, cwd, saved) : undefined;
+      const candidate = previous ?? current;
+      const resume = record && canResumeSession(record, o.prompt, candidate.fingerprint) ? record : undefined;
+      const fork = parent?.fingerprint === candidate.fingerprint && decideForkDelta(parent, o.prompt) ? parent : undefined;
+      const prefix = resume || fork ? candidate : current;
       let created = false;
-      const record = await deps.store.get(key);
-      // Resume the stored agy session when config and history prefix match (including after an
-      // interrupted or mid-tool-call turn so prompt cache survives process restarts).
-      const resumeId = canResumeSession(record, o.prompt, fingerprint) ? record!.agySessionId : undefined;
-      // On the first turn of an OpenCode forked session, fork the parent's clean agy session
-      // only when its stored messages are an exact prefix of this prompt (tip fork).
-      let forkParent: SessionRecord | undefined;
-      if (!record && ctx.forkSourceKey && !deps.pool.get(ctx.forkSourceKey)?.turn) {
-        const candidate = await deps.store.get(ctx.forkSourceKey);
-        if (
-          candidate &&
-          candidate.fingerprint === fingerprint &&
-          decideForkDelta(candidate, o.prompt) !== undefined
-        ) {
-          forkParent = candidate;
-        }
-      }
-      const acquired = await waitBounded(
-        deps.pool.acquire(key, fingerprint, async () => {
+      const live = yield* poolOperation(() =>
+        deps.pool.acquire(key, prefix.fingerprint, async () => {
           created = true;
           const s = await LiveSession.create(deps, {
             key,
-            fingerprint,
+            fingerprint: prefix.fingerprint,
             tools: ctx.tools,
-            session: this.sessionParams(ctx, ctx.tools, cwd),
+            session: this.sessionParams({ ...ctx, system: prefix.system }, ctx.tools, cwd),
             auth,
-            ...(resumeId ? { resumeId } : forkParent ? { forkFromId: forkParent.agySessionId } : {}),
+            ...(resume ? { resumeId: resume.agySessionId } : fork ? { forkFromId: fork.agySessionId } : {}),
+            ...(prefix === previous ? {
+              fresh: { fingerprint: current.fingerprint, session: this.sessionParams(ctx, ctx.tools, cwd) },
+            } : {}),
           });
-          if (s.resumed && record) {
-            s.record = record;
-            if (record.pendingTurn) s.needsPendingTurnRecovery = true;
-          } else if (s.forked && forkParent) {
-            s.record = { ...forkParent, agySessionId: s.agySessionId! };
-          } else if (!s.resumed && !s.forked && record?.fingerprint === fingerprint) {
+          if (s.resumed && resume) {
+            s.record = resume;
+            s.needsPendingTurnRecovery = Boolean(resume.pendingTurn);
+          } else if (s.forked && fork && s.agySessionId) {
+            s.record = { ...fork, agySessionId: s.agySessionId };
+          } else {
             s.needsFreshSync = true;
           }
           return s;
         }),
-        o.abortSignal,
       );
-      if (acquired.kind !== "done") {
-        out.error(o.abortSignal!.reason);
-        return;
-      }
-      const live = acquired.value;
-      live.busy = true;
-      try {
+      const restart = yield* this.busy(live, Effect.gen({ self: this }, function* () {
         if (!created) live.bridge?.setActiveTools(new Set(ctx.tools.map((t) => t.name)));
-        const forkedParent = created && live.forked ? forkParent : undefined;
         // A new process holds no history unless it resumed or forked an agy session: replay everything
         // (unless the config changed, which decideSync reports).
         // When resuming a pendingTurn session after a restart, the old in-flight MCP turn is gone
         // (live.pending is empty), so recover via catch-up from `deliveredCount` onward.
-        const syncRecord = forkedParent ? forkedParent : live.needsFreshSync ? undefined : record;
-        const decision = decideSync(syncRecord, o.prompt, fingerprint, undefined, {
+        const syncRecord = live.needsFreshSync ? undefined : record ?? live.record;
+        const decision = decideSync(syncRecord, o.prompt, live.fingerprint, undefined, {
           recoverPendingTurn: live.needsPendingTurnRecovery,
         });
         if (decision.kind === "fresh" || decision.kind === "changed") live.takeDeferredBlocks();
@@ -445,63 +446,49 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
             (!hasPendingTools && (decision.blocks.length > 0 || previous.hasDeferred)))
         ) {
           previous.detachAbort?.();
-          live.cancelTurn();
-          const settled = await waitBounded(previous.done, o.abortSignal, deps.cancelSettleTimeoutMs ?? CANCEL_SETTLE_TIMEOUT_MS);
-          if (settled.kind === "aborted") {
-            out.error(o.abortSignal!.reason);
-            return;
-          }
-          if (settled.kind === "timeout") {
+          if (previous.aborted === undefined) live.cancelTurn();
+          const settled = yield* this.awaitTurn(previous);
+          if (Option.isNone(settled)) {
             // agy ignored session/cancel: drop the process; the next acquire respawns and replays history.
             deps.log("warn", "agy-acp: cancelled agy turn did not settle in time; restarting agy");
             // The killed turn may have left partial state: do not resume it.
-            await this.markInterrupted(live);
-            if (deps.pool.get(key) === live) await deps.pool.release(key);
-            else await live.dispose();
-            continue;
+            yield* this.markInterrupted(live);
+            yield* this.discard(key, live);
+            return true;
           }
-          await previous.interruptWrite;
+          if (previous.interruptWrite) yield* previous.interruptWrite;
           live.turn = undefined;
         }
         if (!created && !live.needsFreshSync && (decision.kind === "fresh" || decision.kind === "changed")) {
           live.config.session.modelId = this.modelId;
-          await live.openSession();
+          yield* live.open();
         }
-        if (!live.turn && !(await this.ensureModelBounded(live, o.abortSignal, out))) return;
+        if (!live.turn) yield* live.selectModel(this.modelId, report);
         const cancelledAbortedTurn = Boolean(previous && abortedContinue);
         if (decision.kind === "continue" && !cancelledAbortedTurn) this.resolveToolResults(live, decision);
         const stepBlocks =
           cancelledAbortedTurn && decision.kind === "continue"
             ? (decision.abortedBlocks ?? decision.blocks)
             : decision.blocks;
-        await this.step(o, live, stepBlocks, out);
-        return;
-      } finally {
-        live.busy = false;
-      }
+        yield* this.step(o, live, stepBlocks, out, report);
+        return false;
+      }));
+      if (!restart) return;
     }
+  });
+
+  private awaitTurn(turn: LiveTurn) {
+    return Effect.timeoutOption(turn.done, this.deps.cancelSettleTimeoutMs ?? CANCEL_SETTLE_TIMEOUT_MS);
   }
 
-  private async runSideCall(o: LanguageModelV3CallOptions, ctx: CallContext, out: Out) {
-    const release = await lockSession(this.deps.pool, SIDE_POOL_KEY, o.abortSignal);
-    if (!release) {
-      out.error(o.abortSignal!.reason);
-      return;
-    }
-    try {
-      await this.runSideCallLocked(o, ctx, out);
-    } finally {
-      release();
-    }
+  private discard(key: string, live: LiveSession) {
+    return poolOperation(() => this.deps.pool.get(key) === live ? this.deps.pool.release(key) : live.dispose());
   }
 
-  private async runSideCallLocked(o: LanguageModelV3CallOptions, ctx: CallContext, out: Out) {
+  private readonly runSideCall = Effect.fnUntraced(function* (
+    this: AgyAcpLanguageModel, o: LanguageModelV3CallOptions, ctx: CallContext, auth: AgyAuth, out: Out,
+  ) {
     const { deps } = this;
-    const auth = await deps.auth();
-    if (o.abortSignal?.aborted) {
-      out.error(o.abortSignal.reason);
-      return;
-    }
     const sideFingerprint = fingerprintOf("", [], auth, deps.cwd);
     const sideCallSystem = [
       ctx.kind === "compaction" ? COMPACTION_SYSTEM_TEXT : ctx.system,
@@ -509,7 +496,7 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     ]
       .filter(Boolean)
       .join("\n\n");
-    const sideCwd = ctx.sourceSessionId ? await this.resolveSessionCwd(ctx.sourceSessionId) : deps.cwd;
+    const sideCwd = ctx.sourceSessionId ? yield* this.resolveSessionCwd(ctx.sourceSessionId) : deps.cwd;
     const session = this.sessionParams({ ...ctx, system: sideCallSystem }, [], sideCwd);
     const fallbackBlocks = decideSync(undefined, o.prompt, "").blocks;
     // Compaction and ctx.session.generate can fork the primary agy session on opencode-side
@@ -520,7 +507,8 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       ctx.sourceSessionId &&
       !deps.pool.get(ctx.sourceSessionId)?.turn
     ) {
-      const sourceRecord = await deps.store.get(ctx.sourceSessionId);
+      const source = ctx.sourceSessionId;
+      const sourceRecord = yield* deps.store.get(source);
       const authMatches = !sourceRecord?.authKey || sourceRecord.authKey === authKeyOf(auth);
       if (sourceRecord && authMatches) {
         const deltaBlocks = decideForkDelta(sourceRecord, o.prompt);
@@ -531,15 +519,18 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     }
     // agy sometimes ends a side call with thinking only; one retry in a fresh session usually answers.
     let respawned = false;
-    for (let attempt = 0; attempt <= 1; ) {
-      if (deps.pool.get(SIDE_POOL_KEY)?.dead) await deps.pool.release(SIDE_POOL_KEY);
-      if (o.abortSignal?.aborted) {
-        out.error(o.abortSignal.reason);
-        return;
-      }
-      const reusing = deps.pool.get(SIDE_POOL_KEY)?.config.fingerprint === sideFingerprint;
+    // Remove the slot immediately on interruption; disposal may have to wait for
+    // a pending startup to finish, and must not hold the caller's lock that long.
+    const releaseLate = () => poolOperation(() => deps.pool.release(SIDE_POOL_KEY)).pipe(
+      Effect.ignore,
+      Effect.forkDetach({ startImmediately: true }),
+    );
+    let retry = false;
+    for (;;) {
+      if (deps.pool.get(SIDE_POOL_KEY)?.dead) yield* poolOperation(() => deps.pool.release(SIDE_POOL_KEY));
+      const reusing = deps.pool.get(SIDE_POOL_KEY)?.fingerprint === sideFingerprint;
       let created = false;
-      const acquired = await waitBounded(
+      const live = yield* poolOperation(() =>
         deps.pool.acquire(SIDE_POOL_KEY, sideFingerprint, () => {
           created = true;
           return LiveSession.create(deps, {
@@ -552,75 +543,54 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
             ...(forkCandidate ? { forkFromId: forkCandidate.sourceAgySessionId } : {}),
           });
         }),
-        o.abortSignal,
-      );
-      if (acquired.kind !== "done") {
-        if (!reusing) void deps.pool.release(SIDE_POOL_KEY).catch(() => {});
-        out.error(o.abortSignal!.reason);
-        return;
-      }
-      const live = acquired.value;
+      ).pipe(Effect.onInterrupt(() => reusing ? Effect.void : releaseLate()));
       if (!created) {
         live.config.session = session;
-        const opening = forkCandidate ? live.forkOrOpen(forkCandidate.sourceAgySessionId) : live.openSession();
-        let opened;
-        try {
-          opened = await waitBounded(opening, o.abortSignal);
-        } catch (error) {
-          if (error instanceof JsonRpcError) throw error;
+        const opening = forkCandidate ? live.restore("fork", forkCandidate.sourceAgySessionId) : live.open();
+        const opened = yield* Effect.exit(opening.pipe(Effect.onInterrupt(releaseLate)));
+        if (Exit.isFailure(opened)) {
+          const error = Cause.squash(opened.cause);
+          if (error instanceof JsonRpcError) return yield* Effect.fail(error);
           const closed = live.dead || live.proc.connectionClosed;
-          if (deps.pool.get(SIDE_POOL_KEY) === live) await deps.pool.release(SIDE_POOL_KEY);
-          else await live.dispose();
+          yield* this.discard(SIDE_POOL_KEY, live);
           if (closed && !respawned) {
             respawned = true;
             continue;
           }
-          throw error;
-        }
-        if (opened.kind !== "done") {
-          void opening.catch(() => {});
-          void deps.pool.release(SIDE_POOL_KEY).catch(() => {});
-          out.error(o.abortSignal!.reason);
-          return;
+          return yield* Effect.failCause(opened.cause);
         }
       }
-      const usedFork = live.forked && forkCandidate !== undefined;
-      if (forkCandidate && !usedFork) forkCandidate = undefined;
-      const blocks = usedFork ? forkCandidate!.deltaBlocks : fallbackBlocks;
-      const idPrefix = attempt > 0 ? `r${attempt}-` : "";
-      let outcome: StepResult;
-      try {
-        outcome = await this.step(o, live, blocks, out, attempt === 0, idPrefix);
-      } finally {
-        const turn = live.turn;
-        if (turn) {
-          turn.detachAbort?.();
-          if (!turn.settled) {
-            if (turn.aborted === undefined) live.cancelTurn();
-            const settled = await waitBounded(
-              turn.done,
-              undefined,
-              deps.cancelSettleTimeoutMs ?? CANCEL_SETTLE_TIMEOUT_MS,
-            );
-            if (settled.kind === "timeout") {
-              deps.log("warn", "agy-acp: cancelled side call did not settle in time; restarting agy");
-              if (deps.pool.get(SIDE_POOL_KEY) === live) await deps.pool.release(SIDE_POOL_KEY);
-              else await live.dispose();
-            }
-          }
-          live.turn = undefined;
-        }
-        if (live.dead) {
-          if (deps.pool.get(SIDE_POOL_KEY) === live) await deps.pool.release(SIDE_POOL_KEY);
-        } else if (live.agySessionId) {
-          await live.closeSession();
-        }
-      }
+      if (!live.forked) forkCandidate = undefined;
+      const blocks = forkCandidate?.deltaBlocks ?? fallbackBlocks;
+      const outcome = yield* this.step(o, live, blocks, out, this.contextReporter(auth), !retry, retry ? "r1-" : "").pipe(
+        Effect.onExit(() => this.finishSideCall(live)),
+      );
       if (outcome !== "empty") return;
-      attempt++;
+      retry = true;
       deps.log("warn", `agy-acp: agy answered the ${ctx.kind ?? "side"} call with thinking only; retrying once`);
     }
-  }
+  });
+
+  private readonly finishSideCall = Effect.fnUntraced(function* (this: AgyAcpLanguageModel, live: LiveSession) {
+    const turn = live.turn;
+    if (turn) {
+      turn.detachAbort?.();
+      if (!turn.settled) {
+        if (turn.aborted === undefined) live.cancelTurn();
+        const settled = yield* this.awaitTurn(turn);
+        if (Option.isNone(settled)) {
+          this.deps.log("warn", "agy-acp: cancelled side call did not settle in time; restarting agy");
+          yield* this.discard(SIDE_POOL_KEY, live);
+        }
+      }
+      live.turn = undefined;
+    }
+    if (live.dead) {
+      if (this.deps.pool.get(SIDE_POOL_KEY) === live) yield* poolOperation(() => this.deps.pool.release(SIDE_POOL_KEY));
+    } else if (live.agySessionId) {
+      yield* live.close();
+    }
+  });
 
   private resolveToolResults(live: LiveSession, decision: Extract<SyncDecision, { kind: "continue" }>) {
     const rank = (id: string) => {
@@ -638,15 +608,20 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
   }
 
   /** Drains the open turn (if any), then sends the next prompt when there is something to send. */
-  private async step(
+  private readonly step = Effect.fnUntraced(function* (
+    this: AgyAcpLanguageModel,
     o: LanguageModelV3CallOptions,
     live: LiveSession,
     decisionBlocks: AcpContentBlock[],
     out: Out,
+    report: ReportContextLimit,
     retryEmpty = false,
     idPrefix = "",
-  ): Promise<StepResult> {
+  ): Effect.fn.Return<StepResult, Error> {
     const priorDeferred = live.takeDeferredBlocks();
+    const restoreDeferred = () => Effect.sync(() => {
+      if (!live.dead) live.deferBlocks(priorDeferred);
+    });
     let pendingBlocks = [...priorDeferred, ...decisionBlocks];
     let last: PromptResult | undefined;
     let nudged = false;
@@ -658,7 +633,9 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
           : undefined;
       const deferredFromIndex =
         pendingBlocks.length > 0 ? (priorDeferredStart ?? trailingUserStartIndex(o.prompt)) : undefined;
-      const driven = await this.drive(o, live, resumedTurn, out, deferredFromIndex);
+      const driven = yield* this.drive(o, live, resumedTurn, out, deferredFromIndex).pipe(
+        Effect.onInterrupt(restoreDeferred),
+      );
       if (driven.kind !== "settled") {
         if (driven.kind === "tool-calls" && pendingBlocks.length > 0) live.deferBlocks(pendingBlocks);
         else if (priorDeferred.length > 0 && !live.dead) live.deferBlocks(priorDeferred);
@@ -675,11 +652,11 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     const blocks = cleanBlocks([...lateBlocks(lateResults), ...pendingBlocks]);
     if (blocks.length === 0) {
       if (resumedTurn && !resumedTurn.answered) {
-        await this.markInterrupted(live, resumedTurn.inputHashes);
+        yield* this.markInterrupted(live, resumedTurn.inputHashes);
         out.error(new AgyAcpError("empty_reply", EMPTY_REPLY_TEXT));
         return;
       }
-      await this.writeRecord(live, o);
+      yield* this.writeRecord(live, o);
       out.emit({
         type: "finish",
         finishReason: last ? mapStopReason(last.stopReason) : STOP,
@@ -694,18 +671,10 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       }
     };
     const nextPrefix = resumedTurn ? `${idPrefix}t${++live.turnSeq}-` : idPrefix;
-    try {
-      if (!(await this.ensureModelBounded(live, o.abortSignal, out))) {
-        restorePending();
-        return;
-      }
-    } catch (error) {
-      restorePending();
-      throw error;
-    }
-    let turn = live.startTurn(blocks, nextPrefix);
+    yield* live.selectModel(this.modelId, report).pipe(Effect.onError(() => Effect.sync(restorePending)));
+    let turn = yield* live.startTurn(blocks, nextPrefix, report);
     if (priorDeferred.length > 0) turn.hasDeferred = true;
-    let driven = await this.drive(o, live, turn, out);
+    let driven = yield* this.drive(o, live, turn, out).pipe(Effect.onInterrupt(restoreDeferred));
     if (driven.kind !== "settled") {
       if (driven.kind === "tool-calls") turn.hasDeferred = false;
       else if (priorDeferred.length > 0 && !live.dead) live.deferBlocks(priorDeferred);
@@ -715,47 +684,58 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     const nudge = nudged ? undefined : failedCallsNudge(turn, driven.result);
     if (nudge) {
       const first = turn;
-      turn = live.startTurn([nudge], `${idPrefix}t${++live.turnSeq}-`);
-      driven = await this.drive(o, live, turn, out);
+      turn = yield* live.startTurn([nudge], `${idPrefix}t${++live.turnSeq}-`, report);
+      driven = yield* this.drive(o, live, turn, out);
       if (driven.kind !== "settled") return;
       turn.answered ||= first.answered;
     }
     if (!turn.answered) {
-      await this.markInterrupted(live, turn.inputHashes);
+      yield* this.markInterrupted(live, turn.inputHashes);
       if (retryEmpty) return "empty";
       out.error(new AgyAcpError("empty_reply", EMPTY_REPLY_TEXT));
       return;
     }
-    await this.writeRecord(live, o);
+    yield* this.writeRecord(live, o);
     out.emit({
       type: "finish",
       finishReason: mapStopReason(driven.result.stopReason),
       usage: live.reconcileTurnUsage(turn, driven.result.usage),
     });
-  }
+    return undefined;
+  });
 
   /**
    * Streams one turn until it settles, pauses for OpenCode (`tool-calls` / `detached`),
    * or ends with an error/abort.
    */
-  private async drive(
+  private readonly drive = Effect.fnUntraced(function* (
+    this: AgyAcpLanguageModel,
     o: LanguageModelV3CallOptions,
     live: LiveSession,
     turn: LiveTurn,
     out: Out,
     deferredFromIndex?: number,
-  ): Promise<DriveResult> {
+  ): Effect.fn.Return<DriveResult, Error> {
     const hashes = o.prompt.filter((m) => m.role !== "system").map(hashMessage);
     turn.inputHashes = deferredFromIndex !== undefined ? hashes.slice(0, deferredFromIndex) : hashes;
-    turn.setAbortSignal(o.abortSignal, (reason) => this.onAbort(live, turn, reason));
-    out.onCancel = () => turn.signal.fire();
-    const outcome = await this.consume(turn, out);
-    out.onCancel = undefined;
+    turn.detachAbort?.();
+    out.onCancel = () => turn.signal.openUnsafe();
+    const outcome = yield* this.consume(turn, out).pipe(
+      Effect.ensuring(Effect.sync(() => { out.onCancel = undefined; })),
+      Effect.onInterrupt(() => this.abortTurn(live, turn, o.abortSignal?.reason)),
+    );
+    // An MCP prompt can remain parked after the caller's fiber has exited.
+    if (!turn.settled && (outcome.kind === "detached" || outcome.kind === "tool-calls")) {
+      turn.setAbortSignal(o.abortSignal, (reason) => {
+        const writing = Effect.runFork(this.abortTurn(live, turn, reason));
+        turn.interruptWrite = Fiber.join(writing);
+      });
+    }
     // The reader went away: leave the turn (and its queued parts) for the next call.
     if (outcome.kind === "detached") return { kind: "detached" };
     if (outcome.kind === "tool-calls") {
       turn.answered = false;
-      await this.writeRecord(live, o, true, deferredFromIndex);
+      yield* this.writeRecord(live, o, true, deferredFromIndex);
       // agy reports cumulative PromptResult.usage only at turn end; attribute each LLM round's
       // usage_update once and reconcile the residual when the turn settles.
       const usage = live.takeStepUsage(turn);
@@ -764,13 +744,13 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
     }
     turn.detachAbort?.();
     if (outcome.kind === "aborted") {
-      await turn.interruptWrite;
+      if (turn.interruptWrite) yield* turn.interruptWrite;
       out.error(turn.aborted);
       return { kind: "ended" };
     }
     if (outcome.kind === "violation") {
       live.pending.rejectAll(`agy tool ${outcome.toolName} is not allowed`);
-      await this.markInterrupted(live, turn.inputHashes);
+      yield* this.markInterrupted(live, turn.inputHashes);
       out.error(
         new AgyAcpError(
           "other",
@@ -782,20 +762,20 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       return { kind: "ended" };
     }
     live.turn = undefined;
-    if (turn.settled!.error !== undefined) {
-      const error = toAgyError(turn.settled!.error);
-      await this.markInterrupted(live, turn.inputHashes);
+    if (Exit.isFailure(outcome.exit)) {
+      const error = toAgyError(Cause.squash(outcome.exit.cause));
+      yield* this.markInterrupted(live, turn.inputHashes);
       if (error.code === "crash" || live.dead) {
         live.pending.rejectAll(error.message);
         const key = live.config.key;
-        if (key !== undefined && this.deps.pool.get(key) === live) await this.deps.pool.release(key);
+        if (key !== undefined && this.deps.pool.get(key) === live) yield* poolOperation(() => this.deps.pool.release(key));
       }
       out.error(toStreamError(error, this.deps.now?.()));
       return { kind: "ended" };
     }
     const limit = turn.mapper.rateLimit;
     if (limit !== undefined) {
-      await this.markInterrupted(live, turn.inputHashes);
+      yield* this.markInterrupted(live, turn.inputHashes);
       const detail = /[.!?]$/.test(limit) ? limit : `${limit}.`;
       const hint = /usage limit reached|quota reached|NON_RETRYABLE_QUOTA_EXCEEDED/i.test(limit)
         ? "Wait for the quota to reset or switch model."
@@ -804,15 +784,14 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       return { kind: "ended" };
     }
     live.recordContextUsed(turn.contextUsed);
-    return { kind: "settled", result: turn.settled!.result! };
-  }
+    return { kind: "settled", result: outcome.exit.value };
+  });
 
-  private async consume(turn: LiveTurn, out: Out): Promise<StepOutcome> {
+  private readonly consume = Effect.fnUntraced(function* (turn: LiveTurn, out: Out): Effect.fn.Return<StepOutcome> {
     const emitted: string[] = [];
     for (;;) {
       if (out.closed) return { kind: "detached" };
-      while (turn.queue.length > 0) {
-        const ev = turn.queue.shift()!;
+      for (let ev = turn.queue.shift(); ev; ev = turn.queue.shift()) {
         if (ev.kind === "violation") return { kind: "violation", toolName: ev.toolName };
         out.emit(ev.part);
         if (ev.part.type === "text-delta" || ev.part.type === "tool-call") turn.answered = true;
@@ -828,34 +807,38 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
       }
       if (turn.settled) {
         out.emit(...turn.mapper.finish());
-        return { kind: "settled" };
+        return { kind: "settled", exit: turn.settled };
       }
-      await turn.signal.wait();
+      yield* turn.signal.await;
+      yield* turn.signal.close;
     }
-  }
+  });
 
-  private onAbort(live: LiveSession, turn: LiveTurn, reason: unknown): void {
+  private readonly abortTurn = Effect.fnUntraced(function* (
+    this: AgyAcpLanguageModel, live: LiveSession, turn: LiveTurn, reason: unknown,
+  ) {
     if (turn.settled || turn.aborted !== undefined) return;
     turn.aborted = reason ?? new Error("Aborted");
     live.cancelTurn();
-    turn.interruptWrite = this.markInterrupted(live, turn.inputHashes);
-    turn.signal.fire();
-  }
+    yield* this.markInterrupted(live, turn.inputHashes);
+    yield* turn.signal.open;
+  });
 
-  private async writeRecord(
+  private readonly writeRecord = Effect.fnUntraced(function* (
+    this: AgyAcpLanguageModel,
     live: LiveSession,
     o: LanguageModelV3CallOptions,
     pendingTurn = false,
     deferredFromIndex?: number,
-  ): Promise<void> {
+  ) {
     live.needsPendingTurnRecovery = false;
     live.needsFreshSync = false;
     const key = live.config.key;
-    if (key === undefined) return;
+    if (key === undefined || !live.agySessionId) return;
     const hashes = o.prompt.filter((m) => m.role !== "system").map(hashMessage);
     live.record = {
-      agySessionId: live.agySessionId!,
-      fingerprint: live.config.fingerprint,
+      agySessionId: live.agySessionId,
+      fingerprint: live.fingerprint,
       authKey: authKeyOf(live.config.auth),
       messageHashes: hashes,
       interrupted: false,
@@ -867,39 +850,39 @@ export class AgyAcpLanguageModel implements LanguageModelV3 {
         : {}),
       updatedAt: Date.now(),
     };
-    await this.save(key, live.record);
-  }
+    yield* this.save(key, live.record);
+  });
 
-  private async markInterrupted(live: LiveSession, submittedHashes?: string[]): Promise<void> {
+  private readonly markInterrupted = Effect.fnUntraced(function* (
+    this: AgyAcpLanguageModel, live: LiveSession, submittedHashes?: string[],
+  ) {
     live.needsPendingTurnRecovery = false;
     live.needsFreshSync = false;
     const key = live.config.key;
-    if (key === undefined) return;
+    if (key === undefined || !live.agySessionId) return;
     const prev = live.record;
     // If unsent steering was deferred in memory, omit `submittedHashes` so a process restart
     // (which loses `live.deferredBlocks`) falls back to full replay rather than dropping it.
     const hasDeferredSteering =
       prev?.deliveredCount !== undefined && prev.deliveredCount < prev.messageHashes.length;
-    const resumable = !hasDeferredSteering && (submittedHashes?.length ?? 0) > 0;
     const { pendingTurn: _pendingTurn, deliveredCount: _deliveredCount, submittedHashes: _submitted, ...rest } =
       prev ?? {};
     live.record = {
       ...rest,
-      agySessionId: live.agySessionId!,
-      fingerprint: prev?.fingerprint ?? live.config.fingerprint,
+      agySessionId: live.agySessionId,
+      fingerprint: live.fingerprint,
       messageHashes: prev?.messageHashes ?? [],
       interrupted: true,
-      ...(resumable ? { submittedHashes: submittedHashes! } : {}),
+      ...(!hasDeferredSteering && submittedHashes?.length ? { submittedHashes } : {}),
       updatedAt: Date.now(),
     };
-    await this.save(key, live.record);
-  }
+    yield* this.save(key, live.record);
+  });
 
-  private async save(key: string, record: NonNullable<LiveSession["record"]>): Promise<void> {
-    try {
-      await this.deps.store.set(key, record);
-    } catch (error) {
-      this.deps.log("warn", `agy-acp: could not save session state: ${error instanceof Error ? error.message : String(error)}`);
-    }
+  private save(key: string, record: SessionRecord) {
+    return this.deps.store.set(key, record).pipe(
+      Effect.catch((error) => Effect.sync(() => this.deps.log("warn", `agy-acp: could not save session state: ${error.message}`))),
+      Effect.uninterruptible,
+    );
   }
 }

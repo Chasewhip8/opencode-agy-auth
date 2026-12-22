@@ -1,20 +1,27 @@
 #!/usr/bin/env node
-// Stdio -> HTTP MCP proxy launched by agy. Only node: imports are allowed here.
+// A separate executable launched by agy, outside OpenCode's module loader.
+// Keep it dependency-free and use only erasable types for Node 24 and Bun.
 import readline from "node:readline";
 
 const url = process.env.AGY_ACP_BRIDGE_URL;
 const token = process.env.AGY_ACP_BRIDGE_TOKEN;
 const shutdown = new AbortController();
-let sessionId;
+let sessionId: string | undefined;
 let failing = false;
 let writeChain = Promise.resolve();
 let initPending = Promise.resolve();
 
-function write(message) {
+type Message = Record<string, unknown>;
+
+function isMessage(value: unknown): value is Message {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function write(message: unknown) {
   const line = `${JSON.stringify(message)}\n`;
   const next = writeChain.then(
     () =>
-      new Promise((resolve) => {
+      new Promise<void>((resolve) => {
         process.stdout.write(line, () => resolve());
       }),
   );
@@ -22,7 +29,7 @@ function write(message) {
   return next;
 }
 
-async function fail(message, reason) {
+async function fail(message: Message, reason: string) {
   if (failing) return;
   failing = true;
   const text = `OpenCode bridge unreachable: ${reason}`;
@@ -33,9 +40,9 @@ async function fail(message, reason) {
   process.exit(1);
 }
 
-function parseBody(contentType, text) {
+function parseBody(contentType: string, text: string): unknown[] {
   if (!text.trim()) return [];
-  const out = [];
+  const out: unknown[] = [];
   if (contentType.includes("text/event-stream")) {
     for (const block of text.split(/\r?\n\r?\n/)) {
       const data = block
@@ -47,14 +54,15 @@ function parseBody(contentType, text) {
     }
     return out;
   }
-  const parsed = JSON.parse(text);
+  const parsed: unknown = JSON.parse(text);
   return Array.isArray(parsed) ? parsed : [parsed];
 }
 
-async function send(message) {
+async function send(message: Message) {
   if (failing || shutdown.signal.aborted) return;
+  if (!url || !token) return fail(message, "AGY_ACP_BRIDGE_URL or AGY_ACP_BRIDGE_TOKEN is not set");
   try {
-    const headers = {
+    const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
@@ -73,7 +81,7 @@ async function send(message) {
     for (const reply of parseBody(res.headers.get("content-type") ?? "", text)) {
       // Transport-level errors (e.g. a pre-initialize server/discover) carry id null; agy
       // drops replies it cannot correlate, so echo the request id.
-      if (reply && reply.error && reply.id == null && message.id !== undefined && message.id !== null) {
+      if (isMessage(reply) && reply.error && reply.id == null && message.id != null) {
         reply.id = message.id;
       }
       await write(reply);
@@ -91,33 +99,24 @@ async function send(message) {
   }
 }
 
-function forward(line) {
+function forward(line: string): void {
   if (!line.trim()) return;
-  let message;
+  let message: unknown;
   try {
     message = JSON.parse(line);
   } catch {
     process.stderr.write("bridge-proxy: ignoring non-JSON input line\n");
     return;
   }
-  if (!url || !token) {
-    void fail(message, "AGY_ACP_BRIDGE_URL or AGY_ACP_BRIDGE_TOKEN is not set");
-    return;
-  }
-  if (message && typeof message === "object" && message.method === "initialize") {
-    const prev = initPending;
-    const next = prev.then(() => send(message));
-    initPending = next.catch(() => {});
-    return next;
-  }
-  const wait = initPending;
-  return wait.then(() => send(message));
+  if (!isMessage(message)) return;
+  // Only initialization is a barrier. Parallel calls must be able to resolve
+  // out of order while their writes to stdout stay serialized.
+  const sent = initPending.then(() => send(message));
+  if (message.method === "initialize") initPending = sent;
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on("line", (line) => {
-  void forward(line);
-});
+rl.on("line", forward);
 rl.on("close", () => {
   shutdown.abort();
 });

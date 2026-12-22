@@ -102,7 +102,7 @@ describe("agy 429 chat text", () => {
 describe("text and reasoning blocks", () => {
   it("accepts agy 1.5.28 step-keyed messageId on message and thought chunks", () => {
     const m = new StreamMapper();
-    const withId = (u: AcpSessionUpdate): AcpSessionUpdate => ({ ...u, messageId: "step-3" }) as AcpSessionUpdate;
+    const withId = (u: AcpSessionUpdate) => ({ ...u, messageId: "step-3" });
     const t = m.map(withId(thought("hmm"))).parts;
     const a = m.map(withId(msg("he"))).parts;
     const b = m.map(withId(msg("llo"))).parts;
@@ -370,7 +370,7 @@ describe("violations", () => {
   it.each(["run_command", "write_file", undefined])("rejects %s", (name) => {
     const m = new StreamMapper();
     m.map(msg("x"));
-    const ev = m.map({ sessionUpdate: "tool_call", toolCallId: "v", name });
+    const ev = m.map({ sessionUpdate: "tool_call", toolCallId: "v", ...(name && { name }) });
     expect(ev.violation).toEqual({ toolName: name ?? "" });
     expect(ev.parts.some((p) => p.type === "tool-call")).toBe(false);
   });

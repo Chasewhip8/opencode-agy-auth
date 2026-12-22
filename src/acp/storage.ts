@@ -1,161 +1,144 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import type { StorageDomain } from "@opencode/plugin/effect/storage";
+import { Clock, Effect, Option, Schema } from "effect";
+import { agyAcpDataDir } from "./constants";
 import type { PersistedModel } from "./register-catalog";
+import { takeSession } from "./session-lock";
 import { SESSION_MAX_AGE_MS, type SessionRecord, type SessionStoreLike } from "./session-sync";
-import type { OpenCodeV2StorageDomain } from "./types";
 
-const SESSION_PREFIX = "sessions/";
-const CATALOG_PREFIX = "catalog/";
+const MIGRATED = "migrations/sessions.json";
+const sessionKey = (id: string) => `sessions/${id}`;
+const catalogKey = (identity: string) => `catalog/${identity}`;
 
-function isRecordObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+const Hashes = Schema.mutable(Schema.Array(Schema.String));
+const Session = Schema.Struct({
+  agySessionId: Schema.NonEmptyString,
+  fingerprint: Schema.String,
+  authKey: Schema.optionalKey(Schema.String),
+  messageHashes: Hashes,
+  interrupted: Schema.Boolean,
+  submittedHashes: Schema.optionalKey(Hashes),
+  pendingTurn: Schema.optionalKey(Schema.Boolean),
+  deliveredCount: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  updatedAt: Schema.Finite,
+});
+const Catalog = Schema.mutable(Schema.Array(Schema.Struct({
+  modelId: Schema.NonEmptyString,
+  name: Schema.optionalKey(Schema.String),
+  contextLimit: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThan(0))),
+  hidden: Schema.optionalKey(Schema.Boolean),
+})));
+
+const decodeFile = Schema.decodeOption(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)));
+const decodeEntry = Schema.decodeUnknownOption(Session);
+// The initial v2 adapter stored JSON strings. New writes use host JSON values directly.
+const decodeSession = Schema.decodeUnknownOption(Schema.Union([Session, Schema.fromJsonString(Session)]));
+const decodeCatalog = Schema.decodeUnknownOption(Schema.Union([Catalog, Schema.fromJsonString(Catalog)]));
+
+// Different locations get different storage objects for the same plugin ID.
+// Share the lock owner, not the storage facade, across those registrations.
+const storageLocks = {};
+
+function withKey<A, E>(key: string, action: () => Effect.Effect<A, E>): Effect.Effect<A, E> {
+  return Effect.scoped(Effect.andThen(takeSession(storageLocks, key), action));
 }
 
-function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((item) => typeof item === "string");
+// StorageDomain has no typed error channel. Degrade host defects to cache
+// misses, without swallowing interruption when the plugin scope closes.
+function bestEffort<A>(action: Effect.Effect<A>): Effect.Effect<A | undefined> {
+  return action.pipe(Effect.catchDefect(() => Effect.succeed(undefined)));
 }
 
-function parseSessionRecord(raw: string): SessionRecord | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return undefined;
-  }
-  if (!isRecordObject(parsed)) return undefined;
-  if (typeof parsed.agySessionId !== "string" || parsed.agySessionId.length === 0) return undefined;
-  if (typeof parsed.fingerprint !== "string") return undefined;
-  if (!isStringArray(parsed.messageHashes)) return undefined;
-  if (typeof parsed.interrupted !== "boolean") return undefined;
-  if (typeof parsed.updatedAt !== "number" || !Number.isFinite(parsed.updatedAt)) return undefined;
-  if (parsed.authKey !== undefined && typeof parsed.authKey !== "string") return undefined;
-  if (parsed.submittedHashes !== undefined && !isStringArray(parsed.submittedHashes)) return undefined;
-  if (parsed.pendingTurn !== undefined && typeof parsed.pendingTurn !== "boolean") return undefined;
-  if (
-    parsed.deliveredCount !== undefined &&
-    (typeof parsed.deliveredCount !== "number" || !Number.isInteger(parsed.deliveredCount) || parsed.deliveredCount < 0)
-  ) {
-    return undefined;
-  }
-
-  return {
-    agySessionId: parsed.agySessionId,
-    fingerprint: parsed.fingerprint,
-    ...(parsed.authKey === undefined ? {} : { authKey: parsed.authKey }),
-    messageHashes: [...parsed.messageHashes],
-    interrupted: parsed.interrupted,
-    ...(parsed.submittedHashes === undefined ? {} : { submittedHashes: [...parsed.submittedHashes] }),
-    ...(parsed.pendingTurn === undefined ? {} : { pendingTurn: parsed.pendingTurn }),
-    ...(parsed.deliveredCount === undefined ? {} : { deliveredCount: parsed.deliveredCount }),
-    updatedAt: parsed.updatedAt,
-  };
+/** Import the read-only 1.6.1 snapshot once. A failed import can retry on the next setup. */
+export function migrateSessions(
+  storage: StorageDomain,
+  filePath = path.join(agyAcpDataDir(), "sessions.json"),
+): Effect.Effect<void> {
+  const migrate = withKey(MIGRATED, () => Effect.gen(function* () {
+    if ((yield* storage.get(MIGRATED)) === true) return;
+    const source = yield* Effect.tryPromise({
+      try: (signal) => readFile(filePath, { encoding: "utf8", signal }),
+      catch: (error) => error,
+    }).pipe(Effect.catch((error) =>
+      error instanceof Error && "code" in error && error.code === "ENOENT"
+        ? Effect.succeed("{}")
+        : Effect.fail(error),
+    ));
+    const entries = decodeFile(source);
+    if (Option.isNone(entries)) return;
+    const cutoff = (yield* Clock.currentTimeMillis) - SESSION_MAX_AGE_MS;
+    let complete = true;
+    for (const [id, raw] of Object.entries(entries.value)) {
+      const record = Option.getOrUndefined(decodeEntry(raw));
+      if (!id || !record || record.updatedAt < cutoff) continue;
+      const key = sessionKey(id);
+      const imported = yield* withKey(key, () => Effect.gen(function* () {
+        if ((yield* storage.get(key)) === undefined) yield* storage.set(key, record);
+        return true;
+      })).pipe(bestEffort);
+      if (!imported) complete = false;
+    }
+    if (complete) yield* storage.set(MIGRATED, true);
+  }));
+  return migrate.pipe(Effect.ignore, bestEffort);
 }
 
-function parsePersistedModel(item: unknown): PersistedModel | undefined {
-  if (!isRecordObject(item)) return undefined;
-  if (typeof item.modelId !== "string" || item.modelId.length === 0) return undefined;
-  if (item.name !== undefined && typeof item.name !== "string") return undefined;
-  if (
-    item.contextLimit !== undefined &&
-    (typeof item.contextLimit !== "number" || !Number.isInteger(item.contextLimit) || item.contextLimit <= 0)
-  ) {
-    return undefined;
-  }
-  if (item.hidden !== undefined && typeof item.hidden !== "boolean") return undefined;
-
-  return {
-    modelId: item.modelId,
-    ...(item.name === undefined ? {} : { name: item.name }),
-    ...(item.contextLimit === undefined ? {} : { contextLimit: item.contextLimit }),
-    ...(item.hidden ? { hidden: true } : {}),
-  };
+function removeSession(storage: StorageDomain, key: string): Effect.Effect<void> {
+  return Effect.gen(function* () {
+    // A prior migration may have stopped before writing the completion marker.
+    // Leave a tombstone only in that case, so a retry cannot resurrect this ID.
+    if ((yield* storage.get(MIGRATED)) !== true) yield* storage.set(key, null);
+    else yield* storage.remove(key);
+  });
 }
 
-function parseCatalog(raw: string): PersistedModel[] | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return undefined;
-  }
-  if (!Array.isArray(parsed)) return undefined;
-  const seen = new Set<string>();
-  const out: PersistedModel[] = [];
-  for (const item of parsed) {
-    const model = parsePersistedModel(item);
-    if (!model || seen.has(model.modelId)) return undefined;
-    seen.add(model.modelId);
-    out.push(model);
-  }
-  return out;
-}
-
-/**
- * OpenCode v2 `ctx.storage` adapter for session records. Each session lives
- * under `sessions/<id>` so concurrent locations do not clobber one another.
- */
+/** Keep each read/expiry or write in the caller's fiber under one per-session lock. */
 export class StorageSessionStore implements SessionStoreLike {
   constructor(
-    private readonly storage: OpenCodeV2StorageDomain,
-    private readonly now: () => number = Date.now,
+    private readonly storage: StorageDomain,
+    private readonly now?: () => number,
   ) {}
 
-  async get(id: string): Promise<SessionRecord | undefined> {
-    const key = `${SESSION_PREFIX}${id}`;
-    let raw: string | undefined;
-    try {
-      raw = await this.storage.get(key);
-    } catch {
+  get(id: string): Effect.Effect<SessionRecord | undefined> {
+    const { storage, now } = this;
+    const key = sessionKey(id);
+    return withKey(key, () => Effect.gen(function* () {
+      const record = Option.getOrUndefined(decodeSession(yield* storage.get(key)));
+      if (!record) return undefined;
+      const timestamp = now ? now() : yield* Clock.currentTimeMillis;
+      if (record.updatedAt >= timestamp - SESSION_MAX_AGE_MS) return record;
+      yield* removeSession(storage, key);
       return undefined;
-    }
-    if (typeof raw !== "string") return undefined;
-    const record = parseSessionRecord(raw);
-    if (!record) return undefined;
-    if (record.updatedAt < this.now() - SESSION_MAX_AGE_MS) {
-      await this.delete(id);
-      return undefined;
-    }
-    return record;
+    })).pipe(bestEffort);
   }
 
-  async set(id: string, record: SessionRecord): Promise<void> {
-    try {
-      await this.storage.set(`${SESSION_PREFIX}${id}`, JSON.stringify(record));
-    } catch {
-      // Storage failures degrade gracefully without failing turns.
-    }
+  set(id: string, record: SessionRecord): Effect.Effect<void> {
+    const key = sessionKey(id);
+    return withKey(key, () => this.storage.set(key, { ...record })).pipe(bestEffort);
   }
 
-  async delete(id: string): Promise<void> {
-    try {
-      await this.storage.remove(`${SESSION_PREFIX}${id}`);
-    } catch {
-      // Storage failures degrade gracefully without failing turns.
-    }
+  delete(id: string): Effect.Effect<void> {
+    const key = sessionKey(id);
+    return withKey(key, () => removeSession(this.storage, key)).pipe(bestEffort);
   }
 }
 
-/**
- * Per-identity persisted model catalog (including learned context limits and
- * deprecated/hidden markers) stored under `catalog/<identity>`.
- */
+/** Per-identity model catalog including learned limits and deprecated models. */
 export class CatalogCache {
-  constructor(private readonly storage: OpenCodeV2StorageDomain) {}
+  constructor(private readonly storage: StorageDomain) {}
 
-  async load(identity: string): Promise<PersistedModel[] | undefined> {
-    let raw: string | undefined;
-    try {
-      raw = await this.storage.get(`${CATALOG_PREFIX}${identity}`);
-    } catch {
-      return undefined;
-    }
-    if (typeof raw !== "string") return undefined;
-    return parseCatalog(raw);
+  load(identity: string): Effect.Effect<PersistedModel[] | undefined> {
+    const { storage } = this;
+    return Effect.gen(function* () {
+      const models = Option.getOrUndefined(decodeCatalog(yield* storage.get(catalogKey(identity))));
+      if (!models || new Set(models.map((model) => model.modelId)).size !== models.length) return undefined;
+      return models;
+    }).pipe(bestEffort);
   }
 
-  async save(identity: string, models: readonly PersistedModel[]): Promise<void> {
-    try {
-      await this.storage.set(`${CATALOG_PREFIX}${identity}`, JSON.stringify(models));
-    } catch {
-      // Storage failures degrade gracefully without failing setup or turns.
-    }
+  save(identity: string, models: readonly PersistedModel[]): Effect.Effect<void> {
+    return Effect.suspend(() => this.storage.set(catalogKey(identity), models.map((model) => ({ ...model }))))
+      .pipe(bestEffort);
   }
 }

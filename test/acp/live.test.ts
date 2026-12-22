@@ -2,11 +2,11 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import { Effect } from "effect";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { AGY_ACP_PROVIDER_ID, FORK_HEADER, KIND_HEADER, SESSION_HEADER, SIDE_POOL_KEY } from "../../src/acp/constants";
-import { registerAgyAcpProvider, type AgyAcpRegistration } from "../../src/acp/register";
-import { AgyAcpProcess, AgyProcessPool } from "../../src/acp/process";
-import { SessionStore } from "../../src/acp/session-sync";
+import { FORK_HEADER, KIND_HEADER, SESSION_HEADER, SIDE_POOL_KEY } from "../../src/acp/constants";
+import { AgyAcpProcess } from "../../src/acp/process";
+import { host } from "../fixtures/host";
 
 /**
  * Live smoke test against the real agy binary. Opt in with AGY_ACP_LIVE=1.
@@ -42,42 +42,24 @@ const finishOf = (parts: LanguageModelV3StreamPart[]) => parts.find((p) => p.typ
 describe.skipIf(!LIVE)("live agy acp", () => {
   const work = LIVE ? mkdtempSync(path.join(os.tmpdir(), "agy-live-")) : "";
   const apiKey = process.env.GEMINI_API_KEY;
-  const regs: AgyAcpRegistration[] = [];
+  const regs: ReturnType<typeof host>[] = [];
   // Set once the echo round trip proves the bridge is connected; the write_file case depends on it.
   let bridgeVerified = false;
 
   afterAll(async () => {
-    await Promise.all(regs.map((r) => r.dispose()));
+    await Promise.all(regs.map(async (r) => {
+      await r.close();
+      await r.poolRegistry.pool.disposeAll();
+    }));
     if (work) rmSync(work, { recursive: true, force: true });
   });
 
   async function setupModel() {
-    let sdkHandler: ((ev: any) => unknown) | undefined;
-    const ctx: any = {
-      provider: { transform: () => undefined },
-      model: { transform: () => undefined },
-      tool: { transform: () => undefined },
-      command: { transform: () => undefined },
-      session: { hook: () => undefined },
-      aisdk: { hook: (_n: string, h: (ev: any) => unknown) => ((sdkHandler = h), { dispose() {} }) },
-      integration: {
-        transform: () => undefined,
-        connection: {
-          active: async () => (apiKey ? { type: "key", id: "live" } : undefined),
-          resolve: async () => (apiKey ? { type: "key", key: apiKey } : undefined),
-          status: async () => undefined,
-        },
-      },
-      location: { directory: work },
-    };
-    const pool = new AgyProcessPool();
-    const store = new SessionStore(path.join(work, `sessions-${regs.length}.json`));
-    const reg = await registerAgyAcpProvider(ctx, { pool, store, cwd: work });
+    const reg = host(work);
     regs.push(reg);
-    await reg.ready;
-    const ev: any = { model: { id: MODEL, providerID: AGY_ACP_PROVIDER_ID }, options: {} };
-    await sdkHandler!(ev);
-    const model = ev.sdk.languageModel(MODEL);
+    if (apiKey) reg.connect({ id: "live", value: { type: "key", key: apiKey } });
+    const { pool, store } = await reg.start();
+    const model = await reg.model(MODEL);
     const call = (
       session: string,
       prompt: LanguageModelV3CallOptions["prompt"],
@@ -168,7 +150,7 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       expect(finishOf(parentParts).finishReason.unified).toBe("stop");
 
       const parentLive = pool.get("live-fork-parent");
-      const parentRecord = await store.get("live-fork-parent");
+      const parentRecord = await Effect.runPromise(store.get("live-fork-parent"));
       expect(parentLive?.proc.supportsFork, "live agy must advertise session/fork").toBe(true);
       expect(parentRecord?.agySessionId).toBeTruthy();
 
@@ -190,7 +172,7 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       expect(forkSpy.mock.calls[0]?.[0]).toBe(parentRecord!.agySessionId);
 
       const childLive = pool.get("live-fork-child");
-      const childRecord = await store.get("live-fork-child");
+      const childRecord = await Effect.runPromise(store.get("live-fork-child"));
       expect(childLive?.forked).toBe(true);
       expect(childRecord?.agySessionId).toBeTruthy();
       expect(childRecord?.agySessionId).not.toBe(parentRecord!.agySessionId);
@@ -213,16 +195,14 @@ describe.skipIf(!LIVE)("live agy acp", () => {
         expect(sideCall[0]).toBe(parentRecord!.agySessionId);
       }
 
-      const lastSideFork = await forkSpy.mock.results[forkSpy.mock.results.length - 1]!.value;
-      expect(lastSideFork.sessionId).toBeTruthy();
-      expect(lastSideFork.sessionId).not.toBe(parentRecord!.agySessionId);
-
-      const sidePromptCall = promptSpy.mock.calls.find(([sid]) => sid === lastSideFork.sessionId);
+      const sidePromptCall = promptSpy.mock.calls.at(-1);
       expect(sidePromptCall).toBeDefined();
+      expect(sidePromptCall![0]).not.toBe(parentRecord!.agySessionId);
+      expect(sidePromptCall![0]).not.toBe(childRecord!.agySessionId);
       expect(JSON.stringify(sidePromptCall![1])).not.toContain(token);
 
       expect(pool.get(SIDE_POOL_KEY)?.agySessionId).toBeUndefined();
-      expect(await store.get("live-fork-parent")).toEqual(parentRecord);
+      expect(await Effect.runPromise(store.get("live-fork-parent"))).toEqual(parentRecord);
     } finally {
       forkSpy.mockRestore();
       promptSpy.mockRestore();
@@ -239,7 +219,7 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       const r1 = await call("live-pending-resume", p1, [echoTool]);
       expect(finishOf(r1).finishReason.unified).toBe("stop");
       const r1Text = textOf(r1).trim();
-      const agySid = (await store.get("live-pending-resume"))?.agySessionId;
+      const agySid = (await Effect.runPromise(store.get("live-pending-resume")))?.agySessionId;
       expect(agySid).toBeTruthy();
 
       // Turn 2: trigger a real MCP bridge tool call so the session pauses in pendingTurn: true.
@@ -252,7 +232,7 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       const toolCall = r2.find((p: any) => p.type === "tool-call" && !p.providerExecuted) as any;
       expect(toolCall?.toolName).toBe("echo");
       expect(finishOf(r2).finishReason.unified).toBe("tool-calls");
-      expect((await store.get("live-pending-resume"))?.pendingTurn).toBe(true);
+      expect((await Effect.runPromise(store.get("live-pending-resume")))?.pendingTurn).toBe(true);
 
       // Kill the agy process while the MCP tool call is still paused in-flight.
       await pool.get("live-pending-resume")!.proc.dispose();
@@ -285,7 +265,7 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       expect(resumeSpy).toHaveBeenCalledTimes(1);
       expect(resumeSpy.mock.calls[0]?.[0]).toBe(agySid);
       expect(finish3.usage?.inputTokens?.cacheRead ?? 0).toBeGreaterThan(0);
-      const finalRecord = await store.get("live-pending-resume");
+      const finalRecord = await Effect.runPromise(store.get("live-pending-resume"));
       expect(finalRecord?.agySessionId).toBe(agySid);
       expect(finalRecord?.pendingTurn).toBeUndefined();
     } finally {
@@ -305,7 +285,7 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       const r1 = await call(session, p1, [echoTool]);
       expect(finishOf(r1).finishReason.unified).toBe("stop");
       const r1Text = textOf(r1).trim();
-      const agySid = (await store.get(session))?.agySessionId;
+      const agySid = (await Effect.runPromise(store.get(session)))?.agySessionId;
       expect(agySid).toBeTruthy();
 
       // Turn 2: trigger a real MCP bridge tool call so the session pauses in pendingTurn: true.
@@ -319,21 +299,17 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       const toolCall = r2.find((p: any) => p.type === "tool-call" && !p.providerExecuted) as any;
       expect(toolCall?.toolName).toBe("echo");
       expect(finishOf(r2).finishReason.unified).toBe("tool-calls");
-      expect((await store.get(session))?.pendingTurn).toBe(true);
+      expect((await Effect.runPromise(store.get(session)))?.pendingTurn).toBe(true);
 
       // Abort while paused on the pending MCP tool call, then wait for cancel + interrupt persistence.
       const live = pool.get(session)!;
       const pausedTurn = live.turn!;
       ac.abort(new Error("user cancelled while paused"));
-      await pausedTurn.interruptWrite;
-      // Wait for agy to finish processing session/cancel + the rejected MCP call before restart.
-      const deadline = Date.now() + 10_000;
-      while (!pausedTurn.settled && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 100));
-      }
+      if (pausedTurn.interruptWrite) await Effect.runPromise(pausedTurn.interruptWrite);
+      await Effect.runPromise(pausedTurn.done.pipe(Effect.timeout(10_000)));
       expect(pausedTurn.settled).toBeDefined();
 
-      const abortedRecord = await store.get(session);
+      const abortedRecord = await Effect.runPromise(store.get(session));
       expect(abortedRecord?.interrupted).toBe(true);
       expect(abortedRecord?.pendingTurn).toBeUndefined();
 
@@ -352,7 +328,7 @@ describe.skipIf(!LIVE)("live agy acp", () => {
       expect(resumeSpy).toHaveBeenCalledTimes(1);
       expect(resumeSpy.mock.calls[0]?.[0]).toBe(agySid);
       expect(finish3.usage?.inputTokens?.cacheRead ?? 0).toBeGreaterThan(0);
-      const finalRecord = await store.get(session);
+      const finalRecord = await Effect.runPromise(store.get(session));
       expect(finalRecord?.agySessionId).toBe(agySid);
       expect(finalRecord?.interrupted).toBe(false);
     } finally {

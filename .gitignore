@@ -7,7 +7,3 @@ agy_chat_log/
 docs/superpowers
 .worktrees/
 .superpowers/
-
-# pnpm
-pnpm-lock.yaml
-pnpm-workspace.yaml

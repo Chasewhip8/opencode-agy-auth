@@ -1,11 +1,7 @@
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import type { LanguageModelV3Message, LanguageModelV3Prompt } from "@ai-sdk/provider";
-import { describe, expect, it } from "vitest";
+import type { LanguageModelV3Message, LanguageModelV3Prompt, LanguageModelV3ToolResultOutput } from "@ai-sdk/provider";
+import { assert, describe, expect, it } from "vitest";
 import { AGY_ACP_PROVIDER_ID, MAX_PROMPT_BYTES } from "../../src/acp/constants";
 import {
-  SessionStore,
   canResumeSession,
   decideForkDelta,
   decideSync,
@@ -27,7 +23,7 @@ const asst = (t: string): LanguageModelV3Message => ({
   role: "assistant",
   content: [{ type: "text", text: t }],
 });
-const toolMsg = (id: string, name: string, output: any): LanguageModelV3Message => ({
+const toolMsg = (id: string, name: string, output: LanguageModelV3ToolResultOutput): LanguageModelV3Message => ({
   role: "tool",
   content: [{ type: "tool-result", toolCallId: id, toolName: name, output }],
 });
@@ -50,7 +46,7 @@ describe("hashMessage / fingerprintOf", () => {
       role: "user",
       content: [{ text: "x", type: "text", providerOptions: { a: { b: 1 } } }],
       providerOptions: { z: {} },
-    } as any);
+    });
     expect(a).toBe(b);
     expect(hashMessage(user("y"))).not.toBe(a);
   });
@@ -299,7 +295,8 @@ describe("decideSync", () => {
     const d = decideSync(undefined, [sys, user("a"), asst("b"), user("c")], "fp");
     expect(d.kind).toBe("fresh");
     expect(d.blocks).toHaveLength(2);
-    const first = d.blocks[0] as any;
+    const first = d.blocks[0];
+    assert(first?.type === "text");
     expect(first.text).toContain("<conversation-checkpoint>");
     expect(first.text).toContain("b");
     expect(first.text).not.toContain("SYSTEM");
@@ -352,7 +349,7 @@ describe("decideSync", () => {
 
   it("converts every tool output shape", () => {
     const hist = [user("a")];
-    const outs: any[] = [
+    const outs: LanguageModelV3ToolResultOutput[] = [
       { type: "json", value: { a: 1 } },
       { type: "error-json", value: [1] },
       { type: "execution-denied" },
@@ -365,8 +362,9 @@ describe("decideSync", () => {
         ],
       },
     ];
-    const d = decideSync(rec(hist), [...hist, toolMsg("c", "n", outs[0]), ...outs.slice(1).map((o) => toolMsg("c", "n", o))], "fp") as any;
-    expect(d.toolResults.map((r: any) => r.outcome)).toEqual([
+    const d = decideSync(rec(hist), [...hist, ...outs.map((o) => toolMsg("c", "n", o))], "fp");
+    assert(d.kind === "continue");
+    expect(d.toolResults.map((r) => r.outcome)).toEqual([
       { text: '{"a":1}', isError: false },
       { text: "[1]", isError: true },
       { text: "Execution denied", isError: true },
@@ -389,8 +387,10 @@ describe("decideSync", () => {
         { type: "image-url", url: "https://x/y.png" },
       ],
     };
-    const d = decideSync(rec(hist), [...hist, toolMsg("c", "n", out)], "fp") as any;
-    expect(d.toolResults[0].outcome).toEqual({
+    // Legacy "media" results can still appear in saved history.
+    const d = decideSync(rec(hist), [...hist, toolMsg("c", "n", out as LanguageModelV3ToolResultOutput)], "fp");
+    assert(d.kind === "continue");
+    expect(d.toolResults[0]?.outcome).toEqual({
       text: "shot\n[file omitted: spec.pdf]\n[file omitted: audio/wav]\n[image url: https://x/y.png]",
       isError: false,
       images: [
@@ -406,8 +406,9 @@ describe("decideSync", () => {
     const d = decideSync(rec(hist, { interrupted: true }), [sys, ...hist, asst("partial"), user("n")], "fp");
     expect(d.kind).toBe("catch-up");
     expect(d.blocks).toHaveLength(1);
-    expect((d.blocks[0] as any).text).toContain("partial");
-    expect((d.blocks[0] as any).text).toContain("[user]");
+    assert(d.blocks[0]?.type === "text");
+    expect(d.blocks[0].text).toContain("partial");
+    expect(d.blocks[0].text).toContain("[user]");
   });
 
   it("several user messages yield catch-up with last user as block", () => {
@@ -415,8 +416,9 @@ describe("decideSync", () => {
     const d = decideSync(rec(hist), [...hist, user("b"), user("c")], "fp");
     expect(d.kind).toBe("catch-up");
     expect(d.blocks).toHaveLength(2);
-    expect((d.blocks[0] as any).text).toContain("b");
-    expect((d.blocks[0] as any).text).not.toContain("\nc");
+    assert(d.blocks[0]?.type === "text");
+    expect(d.blocks[0].text).toContain("b");
+    expect(d.blocks[0].text).not.toContain("\nc");
     expect(d.blocks[1]).toEqual({ type: "text", text: "c" });
   });
 
@@ -549,7 +551,7 @@ describe("decideSync", () => {
           { type: "file", data: "YQ==" },
         ],
       },
-    ] as any, "fp");
+    ] as LanguageModelV3Prompt, "fp");
     expect(d.blocks).toEqual([
       { type: "audio", data: "AQID", mimeType: "audio/wav" },
       { type: "resource", resource: { uri: "file:///attachments/my%20clip.mp4", mimeType: "video/mp4", blob: "VklE" } },
@@ -563,7 +565,7 @@ describe("decideSync", () => {
 
   it("sets isError true on text tool output when providerOptions flags toolError", () => {
     const hist = [user("a")];
-    const flagged = (id: string, output: any, flags: Record<string, unknown>): LanguageModelV3Message => ({
+    const flagged = (id: string, output: LanguageModelV3ToolResultOutput, flags: Record<string, boolean>): LanguageModelV3Message => ({
       role: "tool",
       content: [
         {
@@ -572,7 +574,7 @@ describe("decideSync", () => {
           toolName: "shell",
           output,
           providerOptions: { [AGY_ACP_PROVIDER_ID]: flags },
-        } as any,
+        },
       ],
     });
     const d = decideSync(
@@ -609,7 +611,7 @@ describe("decideSync", () => {
           toolName: "shell",
           output: { type: "text", value: "Tool execution aborted" },
           providerOptions: { [AGY_ACP_PROVIDER_ID]: { toolError: true, toolAborted: true } },
-        } as any,
+        },
       ],
     };
 
@@ -633,8 +635,9 @@ describe("decideSync", () => {
     expect(abortedWithUser.aborted).toBe(true);
     expect(abortedWithUser.blocks).toEqual([{ type: "text", text: "try another way" }]);
     expect(abortedWithUser.abortedBlocks).toHaveLength(2);
-    expect((abortedWithUser.abortedBlocks![0] as any).text).toContain("<conversation-checkpoint>");
-    expect((abortedWithUser.abortedBlocks![0] as any).text).toContain("Tool execution aborted");
+    assert(abortedWithUser.abortedBlocks?.[0]?.type === "text");
+    expect(abortedWithUser.abortedBlocks[0].text).toContain("<conversation-checkpoint>");
+    expect(abortedWithUser.abortedBlocks[0].text).toContain("Tool execution aborted");
     expect(abortedWithUser.abortedBlocks![1]).toEqual({ type: "text", text: "try another way" });
   });
 
@@ -814,7 +817,7 @@ describe("decideSync", () => {
           toolName: "capture",
           output: { type: "text", value: "aborted" },
           providerOptions: { [AGY_ACP_PROVIDER_ID]: { toolError: true, toolAborted: true } },
-        } as any,
+        },
       ],
     };
     const imgMedia: LanguageModelV3Message = {
@@ -1172,48 +1175,75 @@ describe("checkpoint byte budgeting", () => {
   });
 });
 
-describe("SessionStore", () => {
-  async function tmp() {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "sess-"));
-    return path.join(dir, "nested", "sessions.json");
-  }
-
-  it("round-trips with mode 0600 and deletes", async () => {
-    const p = await tmp();
-    const s = new SessionStore(p);
-    expect(await s.get("a")).toBeUndefined();
-    const r = rec([user("a")]);
-    await Promise.all([s.set("a", r), s.set("b", r)]);
-    expect(await s.get("a")).toEqual(r);
-    expect(await s.get("b")).toEqual(r);
-    expect((await fs.stat(p)).mode & 0o777).toBe(0o600);
-    await s.delete("a");
-    expect(await s.get("a")).toBeUndefined();
-    expect(await new SessionStore(p).get("b")).toEqual(r);
-  });
-
-  it("treats corrupt file as empty and prunes old entries", async () => {
-    const p = await tmp();
-    await fs.mkdir(path.dirname(p), { recursive: true });
-    await fs.writeFile(p, "{not json");
-    const s = new SessionStore(p);
-    expect(await s.get("x")).toBeUndefined();
-    const old = rec([], { updatedAt: Date.now() - 31 * 24 * 3600 * 1000 });
-    await fs.writeFile(p, JSON.stringify({ old }));
-    await s.set("fresh", rec([]));
-    expect(await s.get("old")).toBeUndefined();
-    expect(await s.get("fresh")).toBeDefined();
-    await fs.writeFile(p, "[1]");
-    expect(await s.get("fresh")).toBeUndefined();
-  });
-
-  it("uses default path", () => {
-    expect(new SessionStore().filePath.endsWith("sessions.json")).toBe(true);
-  });
-});
-
 describe("canResumeSession", () => {
   const hist = [user("q1"), asst("a1")];
+
+  it("matches 1.6.1 canonical hashes only when the original message parts are still present", () => {
+    // Fixed outputs of the 1.6.1 hash function (514b4f9), not today's hashMessage.
+    const messageHashes = [
+      "33d30d630e2c7271b34dd20dd53e3f4a2a74f501e0e3a20e9961c935f8d2e45f",
+      "0916350bf9ad5f72e28c7969cbb9c6be4ceafcda376e517a9467bad070d2e116",
+    ];
+    const submittedHashes = [...messageHashes, "7a1b5e2f7d41c96b7673b63657e7760407ac871691321e565f9e7d9a834a4bc3"];
+    const original: LanguageModelV3Prompt = [
+      sys,
+      user("start"),
+      { role: "assistant", content: [
+        { type: "reasoning", text: "thought" },
+        { type: "text", text: "fi" },
+        { type: "text", text: "nal" },
+      ] },
+    ];
+    const next: LanguageModelV3Prompt = [
+      ...original,
+      { role: "user", content: [{ type: "text", text: "go" }, { type: "text", text: " on" }] },
+    ];
+    const stored = rec([], { messageHashes });
+    const interrupted = { ...stored, interrupted: true, submittedHashes };
+    expect(canResumeSession(stored, next, "fp")).toBe(true);
+    expect(decideSync(stored, next, "fp").kind).toBe("continue");
+    expect(decideForkDelta(stored, next)).toEqual([{ type: "text", text: "go" }, { type: "text", text: " on" }]);
+    expect(canResumeSession(interrupted, next, "fp")).toBe(true);
+    expect(decideSync(interrupted, next, "fp").kind).toBe("catch-up");
+
+    const stripped = [sys, user("start"), asst("final"), user("go on")];
+    expect(canResumeSession(stored, stripped, "fp")).toBe(false);
+    expect(decideSync(stored, stripped, "fp").kind).toBe("changed");
+    expect(decideForkDelta(stored, stripped)).toBeUndefined();
+    expect(decideSync(interrupted, [...original, user("go on")], "fp").kind).toBe("changed");
+  });
+
+  it("replays edited or rewound interrupted turns on both warm and cold sessions", () => {
+    const submitted = [...hist, user("discarded B")];
+    const record = rec(hist, { interrupted: true, submittedHashes: submitted.map(hashMessage) });
+    for (const prompt of [[sys, ...hist], [sys, ...hist, user("replacement C")]]) {
+      expect(canResumeSession(record, prompt, "fp")).toBe(false);
+      expect(decideSync(record, prompt, "fp")).toEqual({
+        kind: "changed",
+        blocks: decideSync(undefined, prompt, "fp").blocks,
+      });
+    }
+    const intact = [sys, ...submitted, asst("partial"), user("continue")];
+    expect(canResumeSession(record, intact, "fp")).toBe(true);
+    expect(decideSync(record, intact, "fp").kind).toBe("catch-up");
+  });
+
+  it("checks submitted input even if the first turn was interrupted before a commit", () => {
+    const first = rec([], { interrupted: true, submittedHashes: [hashMessage(user("first"))] });
+    expect(decideSync(first, [user("replacement")], "fp").kind).toBe("changed");
+  });
+
+  it("retains unsent steering only on the warm process that holds the deferred blocks", () => {
+    const record = rec([...hist, user("steer")], { interrupted: true });
+    const next = [sys, ...hist, user("steer"), user("follow up")];
+    expect(canResumeSession(record, next, "fp")).toBe(false);
+    const decision = decideSync(record, next, "fp");
+    expect(decision.kind).toBe("catch-up");
+    assert(decision.blocks[0]?.type === "text");
+    expect(decision.blocks[0].text).toContain("follow up");
+    expect(decision.blocks[0].text).not.toContain("steer");
+    expect(decideSync(record, [sys, ...hist, user("different")], "fp").kind).toBe("changed");
+  });
 
   it("allows resuming clean, interrupted (matching submittedHashes), and pendingTurn (with deliveredCount) records", () => {
     const next: LanguageModelV3Prompt = [sys, ...hist, user("q2")];

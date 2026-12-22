@@ -2,24 +2,28 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { Effect, Exit, Fiber } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HANDOVER_TIMEOUT_MS, RPC_CONTROL_TIMEOUT_MS, SESSION_CLOSE_TIMEOUT_MS } from "../../src/acp/constants";
 import {
   AgyAcpProcess,
   AgyProcessPool,
   AgyProcessPoolRegistry,
+  SessionSelectionError,
   applyAgyAuthEnv,
   buildAgyEnv,
   fitPromptBlocks,
   readPackageVersion,
+  type AcpPermissionRequest,
   type AgyProcessOptions,
   type PoolEntry,
 } from "../../src/acp/process";
+import { JsonRpcError } from "../../src/acp/rpc";
 
-const pkgVersion = (JSON.parse(readFileSync(path.resolve(__dirname, "../../package.json"), "utf8")) as { version: string })
-  .version;
+const pkgVersion: string = JSON.parse(readFileSync(path.resolve(__dirname, "../../package.json"), "utf8")).version;
 
 const fixture = path.resolve(__dirname, "../fixtures/fake-acp-agent.mjs");
+const run = Effect.runPromise;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const INIT = { expect: "initialize", reply: { protocolVersion: 1, agentCapabilities: { loadSession: true } } };
@@ -54,7 +58,7 @@ function setup(steps: unknown[], extra: Partial<AgyProcessOptions> = {}, env: No
       .map((l) => JSON.parse(l));
   const recv = (method: string) => entries().filter((e) => e.kind === "recv" && e.message.method === method);
   const start = async () => {
-    const p = await AgyAcpProcess.start(opts);
+    const p = await run(AgyAcpProcess.start(opts));
     procs.push(p);
     return p;
   };
@@ -228,6 +232,24 @@ describe("AgyAcpProcess", () => {
     expect(existsSync(file)).toBe(false);
   });
 
+  it("redacts a secret written to stderr across two RPC exchanges", async () => {
+    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "agy-dbg-")), "debug.log");
+    const t = setup(
+      [
+        { ...INIT, stderr: "credential=first-half" },
+        { expect: "session/new", reply: { sessionId: "s" }, stderr: "-second-half\n" },
+      ],
+      {},
+      { AGY_ACP_DEBUG: "1", AGY_ACP_DEBUG_FILE: file, GOOGLE_API_KEY: "first-half-second-half" },
+    );
+    const p = await t.start();
+    await run(p.newSession({ cwd: "/w" }));
+    await p.dispose();
+    const text = readFileSync(file, "utf8");
+    expect(text).toContain("stderr credential=[redacted]");
+    expect(text).not.toMatch(/first-half|second-half/);
+  });
+
   it("start_authenticates", async () => {
     const t = setup([INIT, AUTH], { authMethod: "gemini-api-key" });
     await t.start();
@@ -279,7 +301,7 @@ describe("AgyAcpProcess", () => {
 
   it("uses default spawn args when none given", async () => {
     await expect(
-      AgyAcpProcess.start({ binaryPath: "/nonexistent/agy-bin", cwd: os.tmpdir(), env: process.env }),
+      run(AgyAcpProcess.start({ binaryPath: "/nonexistent/agy-bin", cwd: os.tmpdir(), env: process.env })),
     ).rejects.toThrow(/ENOENT/);
   });
 
@@ -296,7 +318,7 @@ describe("AgyAcpProcess", () => {
       },
     ]);
     const p = await t.start();
-    const res = await p.newSession({ cwd: "/w", systemPromptAppend: "be nice" });
+    const res = await run(p.newSession({ cwd: "/w", systemPromptAppend: "be nice" }));
     const sent = t.recv("session/new")[0].message.params;
     expect(sent.mcpServers).toEqual([]);
     expect(sent.cwd).toBe("/w");
@@ -311,7 +333,7 @@ describe("AgyAcpProcess", () => {
   it("omits _meta without system prompt", async () => {
     const t = setup([INIT, { expect: "session/new", reply: { sessionId: "s1" } }]);
     const p = await t.start();
-    const res = await p.newSession({ cwd: "/w" });
+    const res = await run(p.newSession({ cwd: "/w" }));
     expect(t.recv("session/new")[0].message.params._meta).toBeUndefined();
     expect(res.models).toEqual([]);
   });
@@ -327,7 +349,7 @@ describe("AgyAcpProcess", () => {
       { expect: "session/set_config_option", reply: {} },
     ]);
     const p = await t.start();
-    const res = await p.newSession({ cwd: "/w", modelId: "claude-sonnet-4-6" });
+    const res = await run(p.newSession({ cwd: "/w", modelId: "claude-sonnet-4-6" }));
     expect(res).toEqual({ sessionId: "s1", models: [], currentModelId: "claude-sonnet-4-6" });
     const methods = t
       .entries()
@@ -358,12 +380,12 @@ describe("AgyAcpProcess", () => {
       { expect: "session/new", reply: { sessionId: "s3", configOptions: [{ id: "other" }] } },
     ]);
     const p = await t.start();
-    await p.newSession({ cwd: "/w", modelId: "m1" });
+    await run(p.newSession({ cwd: "/w", modelId: "m1" }));
     expect(t.recv("session/set_model")).toHaveLength(0);
     expect(t.recv("session/set_config_option")).toHaveLength(0);
-    await p.newSession({ cwd: "/w" });
+    await run(p.newSession({ cwd: "/w" }));
     expect(t.recv("session/set_config_option")).toHaveLength(1);
-    await p.newSession({ cwd: "/w" });
+    await run(p.newSession({ cwd: "/w" }));
     expect(t.recv("session/set_config_option")).toHaveLength(1);
   });
 
@@ -381,7 +403,7 @@ describe("AgyAcpProcess", () => {
       { expect: "session/set_config_option", reply: {} },
     ]);
     const p = await t.start();
-    const res = await p.resumeSession("old-1", { cwd: "/w", systemPromptAppend: "sys", modelId: "m2" });
+    const res = await run(p.resumeSession("old-1", { cwd: "/w", systemPromptAppend: "sys", modelId: "m2" }));
     const sent = t.recv("session/resume")[0].message.params;
     expect(sent).toEqual({
       sessionId: "old-1",
@@ -397,7 +419,38 @@ describe("AgyAcpProcess", () => {
   it("rejects when agy cannot resume the session", async () => {
     const t = setup([INIT, { expect: "session/resume", error: { code: -32602, message: "unknown session" } }]);
     const p = await t.start();
-    await expect(p.resumeSession("gone", { cwd: "/w" })).rejects.toThrow(/unknown session/);
+    const resume = run(p.resumeSession("gone", { cwd: "/w" }));
+    await expect(resume).rejects.toBeInstanceOf(JsonRpcError);
+    await expect(resume).rejects.toThrow(/unknown session/);
+  });
+
+  it.each([
+    { method: "session/resume", reply: null, selection: "session/set_model" },
+    { method: "session/fork", reply: { sessionId: "fork", modes: { currentModeId: "auto" } }, selection: "session/set_config_option" },
+  ])("distinguishes $selection failure after successful $method from a missing session", async ({ method, reply, selection }) => {
+    const error = { code: -32602, message: "invalid selection", data: { option: "denied" } };
+    const t = setup([INIT, { expect: method, reply }, { expect: selection, error }]);
+    const p = await t.start();
+    const opened = run(method === "session/resume"
+      ? p.resumeSession("old", { cwd: "/w", modelId: "x" })
+      : p.forkSession("old", { cwd: "/w" }));
+    await expect(opened).rejects.toBeInstanceOf(SessionSelectionError);
+    await expect(opened).rejects.toMatchObject({
+      code: error.code,
+      message: error.message,
+      cause: expect.objectContaining(error),
+    });
+    await expect(opened).rejects.toHaveProperty("cause", expect.any(JsonRpcError));
+  });
+
+  it("does not wrap selection failures during a fresh session", async () => {
+    const t = setup([
+      INIT,
+      { expect: "session/new", reply: { sessionId: "s1" } },
+      { expect: "session/set_model", error: { code: -32602, message: "unknown model" } },
+    ]);
+    const p = await t.start();
+    await expect(run(p.newSession({ cwd: "/w", modelId: "x" }))).rejects.toBeInstanceOf(JsonRpcError);
   });
 
   it("reports supportsFork from agentCapabilities.sessionCapabilities.fork", async () => {
@@ -431,7 +484,7 @@ describe("AgyAcpProcess", () => {
       { expect: "session/set_config_option", reply: {} },
     ]);
     const p = await t.start();
-    const res = await p.forkSession("parent-1", { cwd: "/w", systemPromptAppend: "sys", modelId: "m2" });
+    const res = await run(p.forkSession("parent-1", { cwd: "/w", systemPromptAppend: "sys", modelId: "m2" }));
     const sent = t.recv("session/fork")[0].message.params;
     expect(sent).toEqual({
       sessionId: "parent-1",
@@ -455,13 +508,74 @@ describe("AgyAcpProcess", () => {
       { expect: "session/fork", reply: {} },
     ]);
     const p = await t.start();
-    await expect(p.forkSession("gone", { cwd: "/w" })).rejects.toThrow(/session not found/);
-    await expect(p.forkSession("empty", { cwd: "/w" })).rejects.toThrow(/no sessionId/);
+    await expect(run(p.forkSession("gone", { cwd: "/w" }))).rejects.toThrow(/session not found/);
+    await expect(run(p.forkSession("empty", { cwd: "/w" }))).rejects.toThrow(/no sessionId/);
   });
 
   it("startup_timeout", async () => {
     const t = setup([{ expect: "initialize" }], { startupTimeoutMs: 50 });
-    await expect(AgyAcpProcess.start(t.opts)).rejects.toThrow(/did not start within/);
+    await expect(run(AgyAcpProcess.start(t.opts))).rejects.toThrow(/did not start within/);
+  });
+
+  it("interrupts a pending handshake and reaps the child before returning to the caller", async () => {
+    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "agy-dbg-")), "debug.log");
+    const t = setup(
+      [INIT, { expect: "authenticate" }],
+      { authMethod: "oauth-personal", startupTimeoutMs: 10_000 },
+      { AGY_ACP_DEBUG: "1", AGY_ACP_DEBUG_FILE: file },
+    );
+    const start = Effect.acquireRelease(AgyAcpProcess.start(t.opts), (p) => Effect.promise(() => p.dispose()));
+    const fiber = Effect.runFork(Effect.scoped(start));
+    try {
+      await vi.waitFor(() => expect(t.recv("authenticate")).toHaveLength(1));
+    } finally {
+      await run(Fiber.interrupt(fiber));
+    }
+    expect(Exit.hasInterrupts(await run(Fiber.await(fiber)))).toBe(true);
+    expect(readFileSync(file, "utf8")).toContain(" exit code=");
+  });
+
+  it("starts lazily with an independent process scope on each execution", async () => {
+    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "agy-dbg-")), "debug.log");
+    const t = setup(
+      [INIT, { expect: "session/new", reply: { sessionId: "active" } }],
+      {},
+      { AGY_ACP_DEBUG: "1", AGY_ACP_DEBUG_FILE: file },
+    );
+    const start = AgyAcpProcess.start(t.opts);
+    expect(existsSync(file)).toBe(false);
+    const first = await run(start);
+    procs.push(first);
+    const second = await run(start);
+    procs.push(second);
+    await first.dispose();
+    await expect(run(second.newSession({ cwd: "/w" }))).resolves.toMatchObject({ sessionId: "active" });
+  });
+
+  it("closes the spawned process before reporting a failed handshake", async () => {
+    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "agy-dbg-")), "debug.log");
+    const t = setup(
+      [INIT, { expect: "authenticate", error: { code: -32000, message: "auth failed" } }],
+      { authMethod: "oauth-personal" },
+      { AGY_ACP_DEBUG: "1", AGY_ACP_DEBUG_FILE: file },
+    );
+    await expect(t.start()).rejects.toBeInstanceOf(JsonRpcError);
+    expect(readFileSync(file, "utf8")).toContain(" exit code=");
+  });
+
+  it("rejects malformed session IDs and prompt results without poisoning the connection", async () => {
+    const t = setup([
+      INIT,
+      { expect: "session/new", reply: { sessionId: 123 } },
+      { expect: "session/new", reply: { sessionId: "ok" } },
+      { expect: "session/prompt", reply: { stopReason: 123 } },
+      { expect: "session/prompt", reply: { stopReason: "end_turn", usage: { inputTokens: 3, outputTokens: "bad" } } },
+    ]);
+    const p = await t.start();
+    await expect(run(p.newSession({ cwd: "/w" }))).rejects.toThrow(/no sessionId/);
+    const { sessionId } = await run(p.newSession({ cwd: "/w" }));
+    await expect(run(p.prompt(sessionId, []))).rejects.toThrow(/stopReason/);
+    await expect(run(p.prompt(sessionId, []))).resolves.toEqual({ stopReason: "end_turn", usage: { inputTokens: 3 } });
   });
 
   it("idle_kill and touch postpones it", async () => {
@@ -481,12 +595,22 @@ describe("AgyAcpProcess", () => {
       { idleTimeoutMs: 100 },
     );
     const p = await t.start();
-    const res = await p.prompt("s1", [{ type: "text", text: "hi" }]);
+    const res = await run(p.prompt("s1", [{ type: "text", text: "hi" }]));
     expect(res).toEqual({ stopReason: "end_turn", usage: { inputTokens: 3 } });
     expect(t.recv("session/prompt")[0].message.params).toEqual({
       sessionId: "s1",
       prompt: [{ type: "text", text: "hi" }],
     });
+  });
+
+  it("releases the idle guard when an unanswered prompt is interrupted", async () => {
+    const t = setup([INIT, { expect: "session/prompt" }], { idleTimeoutMs: 150 });
+    const p = await t.start();
+    const fiber = Effect.runFork(p.prompt("s", []));
+    await vi.waitFor(() => expect(t.recv("session/prompt")).toHaveLength(1));
+    await run(Fiber.interrupt(fiber));
+    expect(p.connectionClosed).toBe(false);
+    await expect(p.exited).resolves.toMatchObject({ signal: "SIGTERM" });
   });
 
   it("sends media blocks the agent advertises in promptCapabilities", async () => {
@@ -505,18 +629,18 @@ describe("AgyAcpProcess", () => {
       { type: "audio" as const, data: "AQID", mimeType: "audio/wav" },
       { type: "resource" as const, resource: { uri: "file:///attachments/a.pdf", mimeType: "application/pdf", blob: "AA" } },
     ];
-    await p.prompt("s1", blocks);
+    await run(p.prompt("s1", blocks));
     expect(t.recv("session/prompt")[0].message.params.prompt).toEqual(blocks);
   });
 
   it("replaces unadvertised media blocks with text notes", async () => {
     const t = setup([INIT, { expect: "session/prompt", reply: { stopReason: "end_turn" } }]);
     const p = await t.start();
-    await p.prompt("s1", [
+    await run(p.prompt("s1", [
       { type: "image", data: "AQID", mimeType: "image/png" },
       { type: "audio", data: "AQID", mimeType: "audio/wav" },
       { type: "resource", resource: { uri: "file:///attachments/a.pdf", mimeType: "application/pdf", blob: "AA" } },
-    ]);
+    ]));
     expect(t.recv("session/prompt")[0].message.params.prompt).toEqual([
       { type: "image", data: "AQID", mimeType: "image/png" },
       { type: "text", text: "[audio omitted: audio/wav not supported by this agy version]" },
@@ -527,7 +651,7 @@ describe("AgyAcpProcess", () => {
   it("exit_rejects_inflight", async () => {
     const t = setup([INIT, { expect: "session/prompt", stderr: "boom", exit: 3 }]);
     const p = await t.start();
-    await expect(p.prompt("s1", [])).rejects.toThrow(/boom/);
+    await expect(run(p.prompt("s1", []))).rejects.toThrow(/boom/);
     const exit = await p.exited;
     expect(exit.code).toBe(3);
     expect(exit.stderrTail).toContain("boom");
@@ -549,14 +673,16 @@ describe("AgyAcpProcess", () => {
     ]);
     const p = await t.start();
     const got: unknown[] = [];
-    const off = p.onUpdate("a", (u) => got.push((u as any).content.text));
+    const off = p.onUpdate("a", (u) => {
+      if (u.sessionUpdate === "agent_message_chunk") got.push(u.content.text);
+    });
     p.onUpdate("a", () => {
       throw new Error("faulty");
     });
-    await p.prompt("a", []);
+    await run(p.prompt("a", []));
     expect(got).toEqual(["1", "2"]);
     off();
-    await p.prompt("a", []);
+    await run(p.prompt("a", []));
     expect(got).toEqual(["1", "2"]);
   });
 
@@ -568,8 +694,8 @@ describe("AgyAcpProcess", () => {
     ]);
     const p = await t.start();
     p.cancel("s1");
-    await p.closeSession("s1");
-    await p.closeSession("s1");
+    await run(p.closeSession("s1"));
+    await run(p.closeSession("s1"));
     await sleep(20);
     expect(t.recv("session/cancel")[0].message.params).toEqual({ sessionId: "s1" });
     expect(t.recv("session/close")).toHaveLength(2);
@@ -585,7 +711,7 @@ describe("AgyAcpProcess", () => {
     const p = await t.start();
     expect(p.connectionClosed).toBe(false);
     const result = await Promise.race([
-      p.newSession({ cwd: "/w" }).then(
+      run(p.newSession({ cwd: "/w" })).then(
         () => "resolved",
         (err: Error) => err.message,
       ),
@@ -601,7 +727,7 @@ describe("AgyAcpProcess", () => {
     const t = setup([INIT, { expect: "session/resume" }], { controlTimeoutMs: 50 });
     const p = await t.start();
     const result = await Promise.race([
-      p.resumeSession("s1", { cwd: "/w" }).then(
+      run(p.resumeSession("s1", { cwd: "/w" })).then(
         () => "resolved",
         (err: Error) => err.message,
       ),
@@ -621,7 +747,7 @@ describe("AgyAcpProcess", () => {
     );
     const p = await t.start();
     const result = await Promise.race([
-      p.newSession({ cwd: "/w", modelId: "m2" }).then(
+      run(p.newSession({ cwd: "/w", modelId: "m2" })).then(
         () => "resolved",
         (err: Error) => err.message,
       ),
@@ -640,13 +766,13 @@ describe("AgyAcpProcess", () => {
       { controlTimeoutMs: 50 },
     );
     const p = await t.start();
-    await p.setModel("s1", "claude-sonnet-4-6");
+    await run(p.setModel("s1", "claude-sonnet-4-6"));
     expect(t.recv("session/set_model")[0].message.params).toEqual({
       sessionId: "s1",
       modelId: "claude-sonnet-4-6",
     });
     const result = await Promise.race([
-      p.setModel("s1", "m2").then(
+      run(p.setModel("s1", "m2")).then(
         () => "resolved",
         (err: Error) => err.message,
       ),
@@ -666,7 +792,7 @@ describe("AgyAcpProcess", () => {
     );
     const p = await t.start();
     const result = await Promise.race([
-      p.newSession({ cwd: "/w" }).then(
+      run(p.newSession({ cwd: "/w" })).then(
         () => "resolved",
         (err: Error) => err.message,
       ),
@@ -681,14 +807,14 @@ describe("AgyAcpProcess", () => {
       { controlTimeoutMs: 50 },
     );
     const p = await t.start();
-    const res = await p.prompt("s1", [{ type: "text", text: "hi" }]);
+    const res = await run(p.prompt("s1", [{ type: "text", text: "hi" }]));
     expect(res).toEqual({ stopReason: "end_turn", usage: undefined });
   });
 
   it("resolves closeSession cleanly after closeTimeoutMs when agent never replies", async () => {
     const t = setup([INIT, { expect: "session/close" }], { closeTimeoutMs: 50 });
     const p = await t.start();
-    const result = await Promise.race([p.closeSession("s1").then(() => "closed"), sleep(300).then(() => "hung")]);
+    const result = await Promise.race([run(p.closeSession("s1")).then(() => "closed"), sleep(300).then(() => "hung")]);
     expect(result).toBe("closed");
     expect(t.recv("session/close")).toHaveLength(1);
   });
@@ -704,36 +830,40 @@ describe("AgyAcpProcess", () => {
   it("permission_dispatch to handler", async () => {
     const t = setup(permStep);
     const p = await t.start();
-    let seen: any;
+    let seen: AcpPermissionRequest | undefined;
     p.onPermissionRequest(async (r) => {
       seen = r;
       return { outcome: { outcome: "selected", optionId: "allow" } };
     });
-    await p.prompt("s1", []);
-    expect(seen.sessionId).toBe("s1");
-    expect(seen.toolCall.toolCallId).toBe("t1");
+    await run(p.prompt("s1", []));
+    expect(seen).toMatchObject({ sessionId: "s1", toolCall: { toolCallId: "t1" } });
     expect(permReply(t)).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
   });
 
   it("permission without handler rejects once", async () => {
     const t = setup(permStep);
     const p = await t.start();
-    await p.prompt("s1", []);
+    await run(p.prompt("s1", []));
     expect(permReply(t)).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
   });
 
   it("permission without reject option cancels", async () => {
-    const t = setup([
-      INIT,
-      { expect: "session/prompt", reply: { stopReason: "end_turn" } },
-    ]);
-    const p = await t.start();
-    // Drive the registered request handler path directly through a second fake option set.
-    const conn = (p as any).conn;
-    const handler = (conn as any).requestHandlers.get("session/request_permission");
-    expect(await handler({ sessionId: "s", toolCall: { toolCallId: "x" }, options: [] })).toEqual({
-      outcome: { outcome: "cancelled" },
-    });
+    const agent = `
+      import readline from "node:readline";
+      const send = (msg) => console.log(JSON.stringify({jsonrpc: "2.0", ...msg}));
+      let prompt;
+      readline.createInterface({ input: process.stdin }).on("line", line => {
+        const {method, id, result} = JSON.parse(line);
+        if (method === "initialize") send({ id, result: {} });
+        if (method === "session/prompt") {
+          prompt = id;
+          send({id: "perm", method: "session/request_permission",
+            params: {sessionId: "s", toolCall: { toolCallId: "x" }, options: []}});
+        }
+        if (id === "perm") send({ id: prompt, result: { stopReason: result.outcome.outcome } });
+      });`;
+    const p = await setup([], { args: ["--input-type=module", "-e", agent] }).start();
+    await expect(run(p.prompt("s", []))).resolves.toMatchObject({ stopReason: "cancelled" });
   });
 
   it("dispose is idempotent and resolves after exit", async () => {
@@ -741,6 +871,14 @@ describe("AgyAcpProcess", () => {
     const p = await t.start();
     await Promise.all([p.dispose(), p.dispose()]);
     await p.dispose();
+    await expect(p.exited).resolves.toBeDefined();
+  });
+
+  it("rejects a pending prompt when disposed, even with a write still in flight", async () => {
+    const p = await setup([INIT, { expect: "session/prompt" }]).start();
+    const prompt = run(p.prompt("s", [{ type: "text", text: "x".repeat(1_000_000) }]));
+    await Promise.all([expect(prompt).rejects.toThrow(/connection closed/), p.dispose()]);
+    expect(p.connectionClosed).toBe(true);
     await expect(p.exited).resolves.toBeDefined();
   });
 
@@ -755,12 +893,12 @@ const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (l) => { const m = JSON.parse(l); process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: {} }) + "\\n"); });
 setInterval(() => {}, 1000);`,
     );
-    const p = await AgyAcpProcess.start({
+    const p = await run(AgyAcpProcess.start({
       binaryPath: process.execPath,
       args: [script],
       cwd: dir,
       env: process.env,
-    });
+    }));
     procs.push(p);
     await p.dispose();
     const exit = await p.exited;
@@ -793,6 +931,16 @@ describe("AgyProcessPool", () => {
     expect(a.disposed).toBe(1);
     expect(b).not.toBe(a);
     expect(pool.get("k")).toBe(b);
+  });
+
+  it("adopts the fingerprint of the actual entry when a legacy session fell back to fresh", async () => {
+    const pool = new AgyProcessPool<PoolEntry>();
+    const fresh = { ...entry("fresh"), fingerprint: "fresh" };
+    const created = await pool.acquire("k", "legacy", async () => fresh);
+    const again = await pool.acquire("k", "fresh", async () => entry("unexpected"));
+    expect(again).toBe(created);
+    const legacy = await pool.acquire("k", "legacy", async () => entry("legacy"));
+    expect(legacy).not.toBe(created);
   });
 
   it("separates keys and disposes all", async () => {
