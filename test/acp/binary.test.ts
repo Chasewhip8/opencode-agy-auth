@@ -10,12 +10,14 @@ import {
   parseAgyModelsOutput,
   probeAgyEffect,
   resolveAgyPathEffect,
-} from "../../src/acp/binary";
-import { MODELS_EXEC_TIMEOUT_MS } from "../../src/acp/constants";
+} from "../../packages/opencode/acp/binary";
+import { MODELS_EXEC_TIMEOUT_MS } from "../../packages/opencode/constants";
 
-const resolveAgyPath = (...args: Parameters<typeof resolveAgyPathEffect>) => Effect.runPromise(resolveAgyPathEffect(...args));
+const resolveAgyPath = (...args: Parameters<typeof resolveAgyPathEffect>) =>
+  Effect.runPromise(resolveAgyPathEffect(...args));
 const probeAgy = (...args: Parameters<typeof probeAgyEffect>) => Effect.runPromise(probeAgyEffect(...args));
-const listAgyModels = (...args: Parameters<typeof listAgyModelsEffect>) => Effect.runPromise(listAgyModelsEffect(...args));
+const listAgyModels = (...args: Parameters<typeof listAgyModelsEffect>) =>
+  Effect.runPromise(listAgyModelsEffect(...args));
 
 let dir: string;
 beforeEach(async () => {
@@ -102,9 +104,9 @@ describe("resolveAgyPath", () => {
     await makeExe("agy.exe", 0o644);
     await makeExe("agy.bat", 0o644);
     await makeExe("agy.cmd", 0o644);
-    expect(
-      await resolveAgyPath({ Path: `"${dir}";""`, Pathext: "cmd; com ; .EXE ; .COM ; .BAT ; " }, "win32"),
-    ).toBe(com);
+    expect(await resolveAgyPath({ Path: `"${dir}";""`, Pathext: "cmd; com ; .EXE ; .COM ; .BAT ; " }, "win32")).toBe(
+      com,
+    );
     expect(await resolveAgyPath({ PATH: dir, PATHEXT: ".COM;.EXE;.BAT;.CMD" }, "win32")).toBe(com);
   });
 

@@ -7,16 +7,21 @@
       "dependencies": {
         "@ai-sdk/provider": "3.0.19",
         "@modelcontextprotocol/sdk": "1.32.3",
-        "@opencode/plugin": "2.6.6",
         "@opencode/schema": "2.6.6",
         "ajv": "8.20.0",
-        "effect": "4.1.0",
       },
       "devDependencies": {
+        "@opencode/plugin": "2.6.6",
         "@types/node": "26.6.12",
         "@vitest/coverage-v8": "5.1.2",
+        "effect": "4.1.0",
+        "prettier": "3.10.1",
         "typescript": "7.1.2",
         "vitest": "5.1.2",
+      },
+      "peerDependencies": {
+        "@opencode/plugin": "2.6.6",
+        "effect": "4.1.0",
       },
     },
   },
@@ -640,6 +645,8 @@
     "postcss-selector-parser": ["postcss-selector-parser@7.2.1", "", { "dependencies": { "util-deprecate": "^1.0.2" } }, "sha512-GwxlMgTTXwIom+ebC7an3k6RaJDwklRQQnfiXsLPGicu8FYV/k/+1/9YY2OU2+r938H2t4X0TDxoif+HP2rjzQ=="],
 
     "powershell-utils": ["powershell-utils@0.2.1", "", {}, "sha512-C+y9x90UElAddDZmV4qOx9W53B61PO7cIqWz2dQsWlwswuq4mr8NEwytdGKboYbQlGZ3awrkTeNvcZiZNHnQ8A=="],
+
+    "prettier": ["prettier@3.10.1", "", { "bin": { "prettier": "bin/prettier.cjs" } }, "sha512-70vp3ZUYoPlFbF9uiTdXHUUCGEIp7d4+6p+8DYbkm2jP7x/3i/paXVF6dopSI3zd/CEitrZN1rc4i85xWmmXlg=="],
 
     "proc-log": ["proc-log@6.1.0", "", {}, "sha512-iG+GYldRf2BQ0UDUAd6JQ/RwzaQy6mXmsk/IzlYyal4A4SNFw54MeH4/tLkF4I5WoWG9SQwuqWzS99jaFQHBuQ=="],
 

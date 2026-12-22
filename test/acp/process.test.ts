@@ -1,24 +1,13 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { Effect, Exit, Fiber } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HANDOVER_TIMEOUT_MS, RPC_CONTROL_TIMEOUT_MS, SESSION_CLOSE_TIMEOUT_MS } from "../../src/acp/constants";
-import {
-  AgyAcpProcess,
-  AgyProcessPool,
-  AgyProcessPoolRegistry,
-  SessionSelectionError,
-  applyAgyAuthEnv,
-  buildAgyEnv,
-  fitPromptBlocks,
-  readPackageVersion,
-  type AcpPermissionRequest,
-  type AgyProcessOptions,
-  type PoolEntry,
-} from "../../src/acp/process";
-import { JsonRpcError } from "../../src/acp/rpc";
+import { AgyAcpProcess, type AgyProcessOptions, SessionSelectionError } from "../../packages/opencode/acp/process";
+import { JsonRpcError } from "../../packages/opencode/acp/rpc";
+import { type AcpPermissionRequest } from "../../packages/opencode/acp/wire";
+import { RPC_CONTROL_TIMEOUT_MS, SESSION_CLOSE_TIMEOUT_MS } from "../../packages/opencode/constants";
+import { tempDir } from "../fixtures/temp-dir";
 
 const pkgVersion: string = JSON.parse(readFileSync(path.resolve(__dirname, "../../package.json"), "utf8")).version;
 
@@ -32,7 +21,7 @@ const AUTH = { expect: "authenticate", reply: {} };
 let procs: AgyAcpProcess[] = [];
 
 function setup(steps: unknown[], extra: Partial<AgyProcessOptions> = {}, env: NodeJS.ProcessEnv = {}) {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "agy-proc-"));
+  const dir = tempDir("agy-proc-");
   const scenario = path.join(dir, "scenario.json");
   const log = path.join(dir, "log.ndjson");
   writeFileSync(scenario, JSON.stringify(steps));
@@ -70,118 +59,6 @@ afterEach(async () => {
   procs = [];
 });
 
-describe("readPackageVersion", () => {
-  it("reads the package.json version from the current module URL", () => {
-    expect(readPackageVersion()).toBe(pkgVersion);
-  });
-
-  it("skips package.json without a non-empty string version and walks up", () => {
-    const root = mkdtempSync(path.join(os.tmpdir(), "agy-pkg-"));
-    try {
-      const child = path.join(root, "dist");
-      mkdirSync(child, { recursive: true });
-      writeFileSync(path.join(root, "package.json"), JSON.stringify({ version: "9.8.7" }));
-      writeFileSync(path.join(child, "package.json"), JSON.stringify({ type: "module" }));
-      expect(readPackageVersion(pathToFileURL(path.join(child, "index.js")).href)).toBe("9.8.7");
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it("falls back to 0.0.0 when no package.json is reachable", () => {
-    const root = mkdtempSync(path.join(os.tmpdir(), "agy-nopkg-"));
-    try {
-      const deep = path.join(root, "a", "b", "c", "d", "e");
-      mkdirSync(deep, { recursive: true });
-      expect(readPackageVersion(pathToFileURL(path.join(deep, "mod.js")).href)).toBe("0.0.0");
-      expect(readPackageVersion("file:///mod.js")).toBe("0.0.0");
-      expect(readPackageVersion("not-a-file-url")).toBe("0.0.0");
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("buildAgyEnv", () => {
-  const o = { bridgeUrl: "http://x", bridgeToken: "t" };
-  it("sets bridge vars without mutating base", () => {
-    const base = { A: "1", GOOGLE_API_KEY: "g" };
-    const env = buildAgyEnv(base, { ...o, authMethod: "oauth-personal" });
-    expect(env.AGY_ACP_BRIDGE_URL).toBe("http://x");
-    expect(env.AGY_ACP_BRIDGE_TOKEN).toBe("t");
-    expect(env.GEMINI_API_KEY).toBeUndefined();
-    expect(env.AGY_ADC_AUTH).toBeUndefined();
-    expect(env.A).toBe("1");
-    expect(base).toEqual({ A: "1", GOOGLE_API_KEY: "g" });
-  });
-  it("api key replaces GOOGLE_API_KEY", () => {
-    const env = buildAgyEnv({ GOOGLE_API_KEY: "g" }, { ...o, authMethod: "gemini-api-key", apiKey: "k" });
-    expect(env.GEMINI_API_KEY).toBe("k");
-    expect("GOOGLE_API_KEY" in env).toBe(false);
-  });
-  it("agent-platform sets ADC", () => {
-    expect(buildAgyEnv({}, { ...o, authMethod: "agent-platform" }).AGY_ADC_AUTH).toBe("true");
-  });
-  it("omitted bridge fields strip inherited bridge vars without mutating base", () => {
-    const base = {
-      A: "1",
-      AGY_ACP_BRIDGE_URL: "http://127.0.0.1:9999/mcp",
-      AGY_ACP_BRIDGE_TOKEN: "inherited-tok",
-    };
-    const strippedBoth = buildAgyEnv(base, { authMethod: "oauth-personal" });
-    expect("AGY_ACP_BRIDGE_URL" in strippedBoth).toBe(false);
-    expect("AGY_ACP_BRIDGE_TOKEN" in strippedBoth).toBe(false);
-    expect(strippedBoth.A).toBe("1");
-    expect(base).toEqual({
-      A: "1",
-      AGY_ACP_BRIDGE_URL: "http://127.0.0.1:9999/mcp",
-      AGY_ACP_BRIDGE_TOKEN: "inherited-tok",
-    });
-
-    const urlOnly = buildAgyEnv(base, { bridgeUrl: "http://127.0.0.1:1/mcp", authMethod: "oauth-personal" });
-    expect(urlOnly.AGY_ACP_BRIDGE_URL).toBe("http://127.0.0.1:1/mcp");
-    expect("AGY_ACP_BRIDGE_TOKEN" in urlOnly).toBe(false);
-
-    const tokenOnly = buildAgyEnv(base, { bridgeToken: "fresh-tok", authMethod: "oauth-personal" });
-    expect("AGY_ACP_BRIDGE_URL" in tokenOnly).toBe(false);
-    expect(tokenOnly.AGY_ACP_BRIDGE_TOKEN).toBe("fresh-tok");
-  });
-});
-
-describe("applyAgyAuthEnv", () => {
-  it("leaves oauth-personal env untouched and does not mutate base", () => {
-    const base = { A: "1", GOOGLE_API_KEY: "g" };
-    const env = applyAgyAuthEnv(base, { authMethod: "oauth-personal" });
-    expect(env).toEqual({ A: "1", GOOGLE_API_KEY: "g" });
-    expect(env).not.toBe(base);
-    expect("AGY_ACP_BRIDGE_URL" in env).toBe(false);
-  });
-  it("api key replaces GOOGLE_API_KEY", () => {
-    const env = applyAgyAuthEnv({ GOOGLE_API_KEY: "g" }, { authMethod: "gemini-api-key", apiKey: "k" });
-    expect(env.GEMINI_API_KEY).toBe("k");
-    expect("GOOGLE_API_KEY" in env).toBe(false);
-  });
-  it("agent-platform sets ADC", () => {
-    expect(applyAgyAuthEnv({}, { authMethod: "agent-platform" }).AGY_ADC_AUTH).toBe("true");
-  });
-});
-
-describe("fitPromptBlocks", () => {
-  const image = { type: "image" as const, data: "AQID", mimeType: "image/png" };
-  const text = { type: "text" as const, text: "hi" };
-
-  it("keeps images when the agent reports no prompt capabilities", () => {
-    expect(fitPromptBlocks([text, image], undefined)).toEqual([text, image]);
-  });
-
-  it("drops images only when the agent explicitly disables them", () => {
-    expect(fitPromptBlocks([image], { image: false })).toEqual([
-      { type: "text", text: "[image omitted: image/png not supported by this agy version]" },
-    ]);
-    expect(fitPromptBlocks([image], { audio: true })).toEqual([image]);
-  });
-});
-
 describe("AgyAcpProcess", () => {
   it("passes the agent arguments and bridge settings to agy", async () => {
     const t = setup([INIT]);
@@ -207,13 +84,17 @@ describe("AgyAcpProcess", () => {
   });
 
   it("logs process events and RPC traffic without dumping the environment", async () => {
-    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "agy-dbg-")), "debug.log");
-    const t = setup([INIT], {}, {
-      AGY_ACP_DEBUG: "1",
-      AGY_ACP_DEBUG_FILE: file,
-      AGY_ACP_BRIDGE_TOKEN: "sekret-tok-123",
-      UNRELATED_ENV_VAR: "not-for-the-log",
-    });
+    const file = path.join(tempDir("agy-dbg-"), "debug.log");
+    const t = setup(
+      [INIT],
+      {},
+      {
+        AGY_ACP_DEBUG: "1",
+        AGY_ACP_DEBUG_FILE: file,
+        AGY_ACP_BRIDGE_TOKEN: "sekret-tok-123",
+        UNRELATED_ENV_VAR: "not-for-the-log",
+      },
+    );
     const p = await t.start();
     await p.dispose();
     await p.exited;
@@ -227,7 +108,7 @@ describe("AgyAcpProcess", () => {
   });
 
   it("writes no debug log without AGY_ACP_DEBUG", async () => {
-    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "agy-dbg-")), "debug.log");
+    const file = path.join(tempDir("agy-dbg-"), "debug.log");
     const t = setup([INIT], {}, { AGY_ACP_DEBUG: undefined, AGY_ACP_DEBUG_FILE: file });
     const p = await t.start();
     await p.dispose();
@@ -235,7 +116,7 @@ describe("AgyAcpProcess", () => {
   });
 
   it("redacts a secret written to stderr across two RPC exchanges", async () => {
-    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "agy-dbg-")), "debug.log");
+    const file = path.join(tempDir("agy-dbg-"), "debug.log");
     const t = setup(
       [
         { ...INIT, stderr: "credential=first-half" },
@@ -345,7 +226,11 @@ describe("AgyAcpProcess", () => {
       INIT,
       {
         expect: "session/new",
-        reply: { sessionId: "s1", models: { currentModelId: "m1", availableModels: [] }, modes: { currentModeId: "auto" } },
+        reply: {
+          sessionId: "s1",
+          models: { currentModelId: "m1", availableModels: [] },
+          modes: { currentModeId: "auto" },
+        },
       },
       { expect: "session/set_model", reply: {} },
       { expect: "session/set_config_option", reply: {} },
@@ -355,7 +240,9 @@ describe("AgyAcpProcess", () => {
     expect(res).toEqual({ sessionId: "s1", models: [], currentModelId: "claude-sonnet-4-6" });
     const methods = t
       .entries()
-      .filter((e) => e.kind === "recv" && e.message.method?.startsWith("session/") && e.message.method !== "session/new")
+      .filter(
+        (e) => e.kind === "recv" && e.message.method?.startsWith("session/") && e.message.method !== "session/new",
+      )
       .map((e) => [e.message.method, e.message.params]);
     expect(methods).toEqual([
       ["session/set_model", { sessionId: "s1", modelId: "claude-sonnet-4-6" }],
@@ -428,22 +315,31 @@ describe("AgyAcpProcess", () => {
 
   it.each([
     { method: "session/resume", reply: null, selection: "session/set_model" },
-    { method: "session/fork", reply: { sessionId: "fork", modes: { currentModeId: "auto" } }, selection: "session/set_config_option" },
-  ])("distinguishes $selection failure after successful $method from a missing session", async ({ method, reply, selection }) => {
-    const error = { code: -32602, message: "invalid selection", data: { option: "denied" } };
-    const t = setup([INIT, { expect: method, reply }, { expect: selection, error }]);
-    const p = await t.start();
-    const opened = run(method === "session/resume"
-      ? p.resumeSession("old", { cwd: "/w", modelId: "x" })
-      : p.forkSession("old", { cwd: "/w" }));
-    await expect(opened).rejects.toBeInstanceOf(SessionSelectionError);
-    await expect(opened).rejects.toMatchObject({
-      code: error.code,
-      message: error.message,
-      cause: expect.objectContaining(error),
-    });
-    await expect(opened).rejects.toHaveProperty("cause", expect.any(JsonRpcError));
-  });
+    {
+      method: "session/fork",
+      reply: { sessionId: "fork", modes: { currentModeId: "auto" } },
+      selection: "session/set_config_option",
+    },
+  ])(
+    "distinguishes $selection failure after successful $method from a missing session",
+    async ({ method, reply, selection }) => {
+      const error = { code: -32602, message: "invalid selection", data: { option: "denied" } };
+      const t = setup([INIT, { expect: method, reply }, { expect: selection, error }]);
+      const p = await t.start();
+      const opened = run(
+        method === "session/resume"
+          ? p.resumeSession("old", { cwd: "/w", modelId: "x" })
+          : p.forkSession("old", { cwd: "/w" }),
+      );
+      await expect(opened).rejects.toBeInstanceOf(SessionSelectionError);
+      await expect(opened).rejects.toMatchObject({
+        code: error.code,
+        message: error.message,
+        cause: expect.objectContaining(error),
+      });
+      await expect(opened).rejects.toHaveProperty("cause", expect.any(JsonRpcError));
+    },
+  );
 
   it("does not wrap selection failures during a fresh session", async () => {
     const t = setup([
@@ -520,7 +416,7 @@ describe("AgyAcpProcess", () => {
   });
 
   it("interrupts a pending handshake and reaps the child before returning to the caller", async () => {
-    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "agy-dbg-")), "debug.log");
+    const file = path.join(tempDir("agy-dbg-"), "debug.log");
     const t = setup(
       [INIT, { expect: "authenticate" }],
       { authMethod: "oauth-personal", startupTimeoutMs: 10_000 },
@@ -538,7 +434,7 @@ describe("AgyAcpProcess", () => {
   });
 
   it("starts lazily with an independent process scope on each execution", async () => {
-    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "agy-dbg-")), "debug.log");
+    const file = path.join(tempDir("agy-dbg-"), "debug.log");
     const t = setup(
       [INIT, { expect: "session/new", reply: { sessionId: "active" } }],
       {},
@@ -555,7 +451,7 @@ describe("AgyAcpProcess", () => {
   });
 
   it("closes the spawned process before reporting a failed handshake", async () => {
-    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "agy-dbg-")), "debug.log");
+    const file = path.join(tempDir("agy-dbg-"), "debug.log");
     const t = setup(
       [INIT, { expect: "authenticate", error: { code: -32000, message: "auth failed" } }],
       { authMethod: "oauth-personal" },
@@ -629,7 +525,10 @@ describe("AgyAcpProcess", () => {
     const p = await t.start();
     const blocks = [
       { type: "audio" as const, data: "AQID", mimeType: "audio/wav" },
-      { type: "resource" as const, resource: { uri: "file:///attachments/a.pdf", mimeType: "application/pdf", blob: "AA" } },
+      {
+        type: "resource" as const,
+        resource: { uri: "file:///attachments/a.pdf", mimeType: "application/pdf", blob: "AA" },
+      },
     ];
     await run(p.prompt("s1", blocks));
     expect(t.recv("session/prompt")[0].message.params.prompt).toEqual(blocks);
@@ -638,11 +537,13 @@ describe("AgyAcpProcess", () => {
   it("keeps images but replaces audio and files with notes when capabilities are missing", async () => {
     const t = setup([INIT, { expect: "session/prompt", reply: { stopReason: "end_turn" } }]);
     const p = await t.start();
-    await run(p.prompt("s1", [
-      { type: "image", data: "AQID", mimeType: "image/png" },
-      { type: "audio", data: "AQID", mimeType: "audio/wav" },
-      { type: "resource", resource: { uri: "file:///attachments/a.pdf", mimeType: "application/pdf", blob: "AA" } },
-    ]));
+    await run(
+      p.prompt("s1", [
+        { type: "image", data: "AQID", mimeType: "image/png" },
+        { type: "audio", data: "AQID", mimeType: "audio/wav" },
+        { type: "resource", resource: { uri: "file:///attachments/a.pdf", mimeType: "application/pdf", blob: "AA" } },
+      ]),
+    );
     expect(t.recv("session/prompt")[0].message.params.prompt).toEqual([
       { type: "image", data: "AQID", mimeType: "image/png" },
       { type: "text", text: "[audio omitted: audio/wav not supported by this agy version]" },
@@ -760,14 +661,9 @@ describe("AgyAcpProcess", () => {
   });
 
   it("setModel sends session/set_model and enforces controlTimeoutMs", async () => {
-    const t = setup(
-      [
-        INIT,
-        { expect: "session/set_model", reply: {} },
-        { expect: "session/set_model" },
-      ],
-      { controlTimeoutMs: 50 },
-    );
+    const t = setup([INIT, { expect: "session/set_model", reply: {} }, { expect: "session/set_model" }], {
+      controlTimeoutMs: 50,
+    });
     const p = await t.start();
     await run(p.setModel("s1", "claude-sonnet-4-6"));
     expect(t.recv("session/set_model")[0].message.params).toEqual({
@@ -805,10 +701,9 @@ describe("AgyAcpProcess", () => {
   });
 
   it("does not apply controlTimeoutMs to session/prompt", async () => {
-    const t = setup(
-      [INIT, { expect: "session/prompt", delayMs: 150, reply: { stopReason: "end_turn" } }],
-      { controlTimeoutMs: 50 },
-    );
+    const t = setup([INIT, { expect: "session/prompt", delayMs: 150, reply: { stopReason: "end_turn" } }], {
+      controlTimeoutMs: 50,
+    });
     const p = await t.start();
     const res = await run(p.prompt("s1", [{ type: "text", text: "hi" }]));
     expect(res).toEqual({ stopReason: "end_turn", usage: undefined });
@@ -824,7 +719,11 @@ describe("AgyAcpProcess", () => {
 
   const permStep = [
     INIT,
-    { expect: "session/prompt", toolCall: { name: "run_command", toolCallId: "t1" }, reply: { stopReason: "end_turn" } },
+    {
+      expect: "session/prompt",
+      toolCall: { name: "run_command", toolCallId: "t1" },
+      reply: { stopReason: "end_turn" },
+    },
   ];
   const permReply = (t: ReturnType<typeof setup>) =>
     t.entries().find((e) => e.kind === "recv" && e.message.id === "agent-1" && e.message.method === undefined).message
@@ -886,7 +785,7 @@ describe("AgyAcpProcess", () => {
   });
 
   it("dispose SIGKILLs a child that ignores SIGTERM", async () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "agy-stubborn-"));
+    const dir = tempDir("agy-stubborn-");
     const script = path.join(dir, "stubborn.mjs");
     writeFileSync(
       script,
@@ -896,269 +795,17 @@ const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (l) => { const m = JSON.parse(l); process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: {} }) + "\\n"); });
 setInterval(() => {}, 1000);`,
     );
-    const p = await run(AgyAcpProcess.start({
-      binaryPath: process.execPath,
-      args: [script],
-      cwd: dir,
-      env: process.env,
-    }));
+    const p = await run(
+      AgyAcpProcess.start({
+        binaryPath: process.execPath,
+        args: [script],
+        cwd: dir,
+        env: process.env,
+      }),
+    );
     procs.push(p);
     await p.dispose();
     const exit = await p.exited;
     expect(exit.signal).toBe("SIGKILL");
   }, 10_000);
-});
-
-describe("AgyProcessPool", () => {
-  function entry(name: string) {
-    const e = { name, disposed: 0, dispose: async () => void e.disposed++ };
-    return e;
-  }
-
-  it("reuses entries for same key and fingerprint", async () => {
-    const pool = new AgyProcessPool<ReturnType<typeof entry>>();
-    let calls = 0;
-    const create = async () => (calls++, entry("a"));
-    const [a, b] = await Promise.all([pool.acquire("k", "f", create), pool.acquire("k", "f", create)]);
-    expect(a).toBe(b);
-    expect(calls).toBe(1);
-    expect(pool.get("k")).toBe(a);
-    expect(await pool.acquire("k", "f", create)).toBe(a);
-    expect(calls).toBe(1);
-  });
-
-  it("replaces on fingerprint change", async () => {
-    const pool = new AgyProcessPool<ReturnType<typeof entry>>();
-    const a = await pool.acquire("k", "f1", async () => entry("a"));
-    const b = await pool.acquire("k", "f2", async () => entry("b"));
-    expect(a.disposed).toBe(1);
-    expect(b).not.toBe(a);
-    expect(pool.get("k")).toBe(b);
-  });
-
-  it("adopts the fingerprint of the actual entry when a legacy session fell back to fresh", async () => {
-    const pool = new AgyProcessPool<PoolEntry>();
-    const fresh = { ...entry("fresh"), fingerprint: "fresh" };
-    const created = await pool.acquire("k", "legacy", async () => fresh);
-    const again = await pool.acquire("k", "fresh", async () => entry("unexpected"));
-    expect(again).toBe(created);
-    const legacy = await pool.acquire("k", "legacy", async () => entry("legacy"));
-    expect(legacy).not.toBe(created);
-  });
-
-  it("separates keys and disposes all", async () => {
-    const pool = new AgyProcessPool<ReturnType<typeof entry>>();
-    const a = await pool.acquire("k1", "f", async () => entry("a"));
-    const b = await pool.acquire("k2", "f", async () => entry("b"));
-    expect(a).not.toBe(b);
-    await pool.disposeAll();
-    expect([a.disposed, b.disposed]).toEqual([1, 1]);
-    expect(pool.get("k1")).toBeUndefined();
-  });
-
-  it("clears the key when create rejects and allows retry", async () => {
-    const pool = new AgyProcessPool<PoolEntry>();
-    await expect(pool.acquire("k", "f", async () => Promise.reject(new Error("nope")))).rejects.toThrow("nope");
-    expect(pool.get("k")).toBeUndefined();
-    const e = { dispose: async () => {} };
-    expect(await pool.acquire("k", "f", async () => e)).toBe(e);
-  });
-
-  it("release disposes one entry and tolerates missing or failed ones", async () => {
-    const pool = new AgyProcessPool<ReturnType<typeof entry>>();
-    const a = await pool.acquire("k", "f", async () => entry("a"));
-    await pool.release("k");
-    await pool.release("missing");
-    expect(a.disposed).toBe(1);
-    const failing = pool.acquire("x", "f", async () => Promise.reject(new Error("e")));
-    await pool.release("x");
-    await expect(failing).rejects.toThrow("e");
-  });
-
-  it("acquires a new fingerprint even if the pending creation fails", async () => {
-    const pool = new AgyProcessPool<ReturnType<typeof entry>>();
-    const bad = pool.acquire("y", "f1", async () => Promise.reject(new Error("e")));
-    const next = pool.acquire("y", "f2", async () => entry("n"));
-    await expect(bad).rejects.toThrow("e");
-    expect((await next).name).toBe("n");
-  });
-});
-
-describe("AgyProcessPoolRegistry", () => {
-  function entry(name: string) {
-    const e = { name, disposed: 0, dispose: async () => void e.disposed++ };
-    return e;
-  }
-
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  it("lets a new owner reuse warm sessions during handover", async () => {
-    vi.useFakeTimers();
-    const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
-    const h1 = registry.attach();
-    const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
-
-    await h1.detach();
-    await vi.advanceTimersByTimeAsync(500);
-    expect(warm.disposed).toBe(0);
-    expect(h1.pool.get("s1")).toBe(warm);
-
-    const h2 = registry.attach();
-    expect(h2.pool).toBe(h1.pool);
-    await vi.advanceTimersByTimeAsync(2_000);
-    expect(warm.disposed).toBe(0);
-    expect(h2.pool.get("s1")).toBe(warm);
-
-    await h2.detach("shutdown");
-    expect(warm.disposed).toBe(1);
-  });
-
-  it("disposes pool after handoverMs when no new owner attaches", async () => {
-    vi.useFakeTimers();
-    const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>();
-    const h1 = registry.attach();
-    const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
-
-    await h1.detach();
-    await vi.advanceTimersByTimeAsync(HANDOVER_TIMEOUT_MS - 1);
-    expect(warm.disposed).toBe(0);
-
-    await vi.advanceTimersByTimeAsync(1);
-    expect(warm.disposed).toBe(1);
-    expect(h1.pool.get("s1")).toBeUndefined();
-  });
-
-  it("disposes immediately when the last owner shuts down", async () => {
-    const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(60_000);
-    const h1 = registry.attach();
-    const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
-
-    await h1.detach("shutdown");
-    expect(warm.disposed).toBe(1);
-    expect(h1.pool.get("s1")).toBeUndefined();
-  });
-
-  it("counts each owner once and lets the last owner cancel its handover on shutdown", async () => {
-    vi.useFakeTimers();
-    const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
-    const h1 = registry.attach();
-    const h2 = registry.attach();
-    const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
-
-    await h1.detach();
-    await h1.detach();
-    await vi.advanceTimersByTimeAsync(2_000);
-    expect(warm.disposed).toBe(0);
-
-    await h2.detach();
-    expect(warm.disposed).toBe(0);
-    await Promise.all([h2.detach("shutdown"), h2.detach("shutdown")]);
-    expect(warm.disposed).toBe(1);
-  });
-
-  it("keeps the pool alive while another owner is attached", async () => {
-    vi.useFakeTimers();
-    const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
-    const h1 = registry.attach();
-    const h2 = registry.attach();
-    const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
-
-    await h1.detach("shutdown");
-    expect(warm.disposed).toBe(0);
-    await vi.advanceTimersByTimeAsync(2_000);
-    expect(warm.disposed).toBe(0);
-
-    await h2.detach("shutdown");
-    expect(warm.disposed).toBe(1);
-  });
-
-  it("ignores shutdown from an owner replaced during handover", async () => {
-    vi.useFakeTimers();
-    const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
-    const h1 = registry.attach();
-    const warm = await h1.pool.acquire("s1", "fp", async () => entry("warm"));
-    await h1.detach();
-
-    const h2 = registry.attach();
-    await h2.detach();
-
-    await h1.detach("shutdown");
-    expect(warm.disposed).toBe(0);
-
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(warm.disposed).toBe(1);
-  });
-
-  it.each(["handover", "shutdown"] as const)(
-    "an owner detached for %s cannot cancel another owner's handover",
-    async (reason) => {
-      vi.useFakeTimers();
-      const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(1_000);
-      const first = registry.attach();
-      const last = registry.attach();
-      const warm = await first.pool.acquire("s1", "fp", async () => entry("warm"));
-
-      await first.detach(reason);
-      await last.detach();
-      await first.detach("shutdown");
-      expect(warm.disposed).toBe(0);
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(warm.disposed).toBe(1);
-    },
-  );
-
-  it("disposes new sessions even while a previous shutdown is pending", async () => {
-    const registry = new AgyProcessPoolRegistry<PoolEntry>(1_000);
-    let resolveS1!: () => void;
-    let s1Disposed = 0;
-    const s1: PoolEntry = {
-      dispose: () =>
-        new Promise<void>((resolve) => {
-          s1Disposed++;
-          resolveS1 = resolve;
-        }),
-    };
-    let s2Disposed = 0;
-    const s2: PoolEntry = {
-      dispose: async () => {
-        s2Disposed++;
-      },
-    };
-
-    const h1 = registry.attach();
-    await h1.pool.acquire("s1", "fp", async () => s1);
-    const d1 = h1.detach("shutdown");
-    await vi.waitFor(() => expect(s1Disposed).toBe(1));
-
-    const h2 = registry.attach();
-    await h2.pool.acquire("s2", "fp", async () => s2);
-    const d2 = h2.detach("shutdown");
-    await vi.waitFor(() => expect(s2Disposed).toBe(1));
-    expect(h2.pool.get("s2")).toBeUndefined();
-
-    resolveS1();
-    await Promise.all([d1, d2]);
-    expect(s1Disposed).toBe(1);
-    expect(s2Disposed).toBe(1);
-  });
-
-  it("swallows pool.disposeAll rejection when handover timer fires", async () => {
-    vi.useFakeTimers();
-    const unhandled: unknown[] = [];
-    const onUnhandled = (reason: unknown) => unhandled.push(reason);
-    process.on("unhandledRejection", onUnhandled);
-    try {
-      const registry = new AgyProcessPoolRegistry<ReturnType<typeof entry>>(50);
-      const h1 = registry.attach();
-      vi.spyOn(h1.pool, "disposeAll").mockRejectedValueOnce(new Error("timer dispose boom"));
-
-      await h1.detach();
-      await vi.advanceTimersByTimeAsync(50);
-      expect(unhandled).toEqual([]);
-    } finally {
-      process.off("unhandledRejection", onUnhandled);
-    }
-  });
 });

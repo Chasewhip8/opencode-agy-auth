@@ -1,12 +1,12 @@
 import { spawn } from "node:child_process";
 import { getEventListeners } from "node:events";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { Effect, Fiber } from "effect";
 import { describe, expect, it } from "vitest";
-import { JsonRpcConnection, JsonRpcError } from "../../src/acp/rpc";
+import { JsonRpcConnection, JsonRpcError } from "../../packages/opencode/acp/rpc";
+import { tempDir } from "../fixtures/temp-dir";
 
 const run = Effect.runPromise;
 
@@ -243,7 +243,7 @@ describe("JsonRpcConnection", () => {
 
 describe("fake-acp-agent fixture", () => {
   it("replies to initialize and logs messages", async () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "fake-acp-"));
+    const dir = tempDir("fake-acp-");
     const scenario = path.join(dir, "s.json");
     const log = path.join(dir, "log.ndjson");
     writeFileSync(scenario, JSON.stringify([{ expect: "initialize", reply: { protocolVersion: 1 } }]));
@@ -256,7 +256,10 @@ describe("fake-acp-agent fixture", () => {
     expect(res).toEqual({ protocolVersion: 1 });
     child.stdin.end();
     await new Promise((r) => child.on("close", r));
-    const lines = readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const lines = readFileSync(log, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
     expect(lines.some((l) => l.kind === "start" && l.env.GEMINI_API_KEY === "unset")).toBe(true);
     expect(lines.some((l) => l.kind === "recv" && l.message.method === "initialize")).toBe(true);
   });

@@ -11,11 +11,13 @@ assert.equal(HOME, join(dirname(process.argv[1]), "home"));
 assert.match(TEST_AGY_BARRIER, /^http:\/\/127\.0\.0\.1:\d+$/);
 const installed = join(HOME, "test-mcp.json");
 const models = ["low", "medium", "high", "xhigh"].map((id) => ({
-  id: `gemini-4-neon-${id}`, label: `Gemini Neon (${id})`,
+  id: `gemini-4-neon-${id}`,
+  label: `Gemini Neon (${id})`,
 }));
 const [cmd, sub, arg] = process.argv.slice(2);
 if (cmd === "--version") console.log("1.6.2");
-else if (cmd === "--output-format") console.log(JSON.stringify({ event: "command_result", command: { data: { models } } }));
+else if (cmd === "--output-format")
+  console.log(JSON.stringify({ event: "command_result", command: { data: { models } } }));
 else if (cmd === "plugin") {
   if (sub === "list" && existsSync(installed)) console.log("opencode-bridge");
   if (sub === "install") writeFileSync(installed, readFileSync(join(arg, "mcp_config.json")));
@@ -28,7 +30,11 @@ async function connectBridge() {
   process.once("exit", () => proxy.kill());
   const replies = createInterface({ input: proxy.stdout })[Symbol.asyncIterator]();
   for (const request of [
-    { id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fixture", version: "1" } } },
+    {
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fixture", version: "1" } },
+    },
     { method: "notifications/initialized" },
     { id: 2, method: "tools/list", params: {} },
   ]) {
@@ -53,9 +59,17 @@ async function serve() {
     if (!method) continue;
     const sessionId = method === "session/new" ? randomUUID() : params?.sessionId;
     const state = join(HOME, `fixture-${sessionId}.json`);
-    appendFileSync(join(HOME, "calls"), JSON.stringify({
-      method, sessionId, cwd: process.cwd(), currentModelId, prompt: params?.prompt, meta: params?._meta,
-    }) + "\n");
+    appendFileSync(
+      join(HOME, "calls"),
+      JSON.stringify({
+        method,
+        sessionId,
+        cwd: process.cwd(),
+        currentModelId,
+        prompt: params?.prompt,
+        meta: params?._meta,
+      }) + "\n",
+    );
     let result = {};
     if (method === "initialize") {
       result = { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } } };
@@ -68,10 +82,17 @@ async function serve() {
     } else if (method === "session/prompt") {
       // Align replies to force overlapping checkpoint writes.
       await fetch(TEST_AGY_BARRIER, { signal: AbortSignal.timeout(15000) });
-      send({ method: "session/update", params: {
-        sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
-      } });
-      result = { stopReason: "end_turn", usage: { inputTokens: 4100, outputTokens: 1, cachedReadTokens: sequence++ ? 4096 : 0 } };
+      send({
+        method: "session/update",
+        params: {
+          sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
+        },
+      });
+      result = {
+        stopReason: "end_turn",
+        usage: { inputTokens: 4100, outputTokens: 1, cachedReadTokens: sequence++ ? 4096 : 0 },
+      };
       writeFileSync(state, JSON.stringify({ currentModelId, sequence }));
     }
     if (id !== undefined) send({ id, result });

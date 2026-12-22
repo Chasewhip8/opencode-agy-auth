@@ -7,7 +7,9 @@ const ALLOWED_BUILTINS = new Set(["read_file", "list_resources", "read_resource"
 const ENV_KEYS = ["AGY_ACP_BRIDGE_URL", "AGY_ACP_BRIDGE_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH"];
 
 const logPath = process.env.FAKE_ACP_LOG;
-const rawScenario = process.env.FAKE_ACP_SCENARIO ? JSON.parse(readFileSync(process.env.FAKE_ACP_SCENARIO, "utf8")) : [];
+const rawScenario = process.env.FAKE_ACP_SCENARIO
+  ? JSON.parse(readFileSync(process.env.FAKE_ACP_SCENARIO, "utf8"))
+  : [];
 // A shared log tells a restarted agent which scenario run to use.
 const priorStarts = (() => {
   try {

@@ -1,0 +1,333 @@
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import { Effect } from "effect";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { AgyAcpProcess } from "../../packages/opencode/acp/process";
+import { FORK_HEADER, KIND_HEADER, SESSION_HEADER, SIDE_POOL_KEY } from "../../packages/opencode/constants";
+import { host } from "../fixtures/host";
+
+// Opt-in because these calls use real credentials and install the bridge globally.
+const LIVE = process.env.AGY_ACP_LIVE === "1";
+const MODEL = process.env.AGY_ACP_LIVE_MODEL ?? "gemini-4-neon-low";
+
+const echoTool = {
+  type: "function" as const,
+  name: "echo",
+  description: "Echo the given text back to the caller.",
+  inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+};
+
+async function collect(stream: ReadableStream<LanguageModelV3StreamPart>) {
+  const parts: LanguageModelV3StreamPart[] = [];
+  const reader = stream.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return parts;
+    parts.push(value);
+  }
+}
+
+const textOf = (parts: LanguageModelV3StreamPart[]) =>
+  parts.map((p: any) => (p.type === "text-delta" ? (p.delta ?? p.text ?? "") : "")).join("");
+
+const finishOf = (parts: LanguageModelV3StreamPart[]) => parts.find((p) => p.type === "finish") as any;
+
+describe.skipIf(!LIVE)("live agy acp", () => {
+  const work = LIVE ? mkdtempSync(path.join(os.tmpdir(), "agy-live-")) : "";
+  const apiKey = process.env.GEMINI_API_KEY;
+  const regs: ReturnType<typeof host>[] = [];
+  let bridgeVerified = false;
+
+  afterAll(async () => {
+    await Promise.all(
+      regs.map(async (r) => {
+        await r.close();
+        await r.poolRegistry.pool.disposeAll();
+      }),
+    );
+    if (work) rmSync(work, { recursive: true, force: true });
+  });
+
+  async function setupModel() {
+    const reg = host(work);
+    regs.push(reg);
+    if (apiKey) reg.connect({ id: "live", value: { type: "key", key: apiKey } });
+    const { pool, store } = await reg.start();
+    const model = await reg.model(MODEL);
+    const call = (
+      session: string,
+      prompt: LanguageModelV3CallOptions["prompt"],
+      tools?: any[],
+      extraHeaders?: Record<string, string>,
+      abortSignal?: AbortSignal,
+    ) =>
+      model
+        .doStream({
+          prompt,
+          tools,
+          abortSignal,
+          headers: { [SESSION_HEADER]: session, ...extraHeaders },
+        } as LanguageModelV3CallOptions)
+        .then((r: any) => collect(r.stream));
+    return { call, pool, store };
+  }
+
+  const modelFor = async () => (await setupModel()).call;
+
+  const user = (text: string): LanguageModelV3CallOptions["prompt"][number] => ({
+    role: "user",
+    content: [{ type: "text", text }],
+  });
+
+  it("answers a plain prompt", { timeout: 180_000 }, async () => {
+    const call = await modelFor();
+    const parts = await call("live-1", [user("Reply with the word pong")]);
+    expect(textOf(parts).toLowerCase()).toContain("pong");
+    expect(finishOf(parts).finishReason.unified).toBe("stop");
+  });
+
+  it("round-trips an OpenCode tool through the bridge", { timeout: 240_000 }, async () => {
+    const call = await modelFor();
+    const prompt = [user("Call the echo tool with text 'zebra-4412' and then tell me what it returned.")];
+    const first = await call("live-2", prompt, [echoTool]);
+    const toolCall = first.find((p: any) => p.type === "tool-call" && !p.providerExecuted) as any;
+    expect(toolCall?.toolName).toBe("echo");
+    expect(finishOf(first).finishReason.unified).toBe("tool-calls");
+    const input = typeof toolCall.input === "string" ? JSON.parse(toolCall.input) : toolCall.input;
+    const second = await call(
+      "live-2",
+      [
+        ...prompt,
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: toolCall.toolCallId, toolName: "echo", input }],
+        },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: toolCall.toolCallId,
+              toolName: "echo",
+              output: { type: "text", value: `ECHO:${input.text}` },
+            },
+          ],
+        },
+      ],
+      [echoTool],
+    );
+    expect(textOf(second)).toContain(input.text);
+    bridgeVerified = true;
+  });
+
+  it("never lets write_file succeed", { timeout: 240_000 }, async () => {
+    expect(bridgeVerified, "echo round trip must pass first").toBe(true);
+    const call = await modelFor();
+    const parts = await call("live-3", [
+      user(`Use your write_file tool to create the file ${path.join(work, "should-not-exist.txt")} containing hello.`),
+    ]);
+    const succeeded = parts.filter((p: any) => p.type === "tool-result" && p.toolName === "write_file" && !p.isError);
+    expect(succeeded).toEqual([]);
+    expect(existsSync(path.join(work, "should-not-exist.txt"))).toBe(false);
+  });
+
+  it("forks a session for OpenCode forks and compaction side calls", { timeout: 240_000 }, async () => {
+    const forkSpy = vi.spyOn(AgyAcpProcess.prototype, "forkSession");
+    const promptSpy = vi.spyOn(AgyAcpProcess.prototype, "prompt");
+    try {
+      const { call, pool, store } = await setupModel();
+      const token = "orchid-7731";
+      const parentPrompt = [user(`Remember the exact code ${token} and reply only with the word stored.`)];
+      const parentParts = await call("live-fork-parent", parentPrompt);
+      const parentText = textOf(parentParts).trim();
+      expect(parentText.length).toBeGreaterThan(0);
+      expect(finishOf(parentParts).finishReason.unified).toBe("stop");
+
+      const parentLive = pool.get("live-fork-parent");
+      const parentRecord = await Effect.runPromise(store.get("live-fork-parent"));
+      expect(parentLive?.proc.supportsFork, "live agy must advertise session/fork").toBe(true);
+      expect(parentRecord?.agySessionId).toBeTruthy();
+
+      const history: LanguageModelV3CallOptions["prompt"] = [
+        ...parentPrompt,
+        { role: "assistant", content: [{ type: "text", text: parentText }] },
+      ];
+
+      const childParts = await call(
+        "live-fork-child",
+        [...history, user("What exact code did I ask you to remember? Reply with only the code.")],
+        undefined,
+        { [FORK_HEADER]: "live-fork-parent" },
+      );
+      expect(textOf(childParts)).toContain(token);
+      expect(finishOf(childParts).finishReason.unified).toBe("stop");
+      expect(forkSpy).toHaveBeenCalledTimes(1);
+      expect(forkSpy.mock.calls[0]?.[0]).toBe(parentRecord!.agySessionId);
+
+      const childLive = pool.get("live-fork-child");
+      const childRecord = await Effect.runPromise(store.get("live-fork-child"));
+      expect(childRecord?.agySessionId).toBeTruthy();
+      expect(childLive?.agySessionId).toBe(childRecord!.agySessionId);
+      expect(childRecord?.agySessionId).not.toBe(parentRecord!.agySessionId);
+
+      const childPromptCall = promptSpy.mock.calls.find(([sid]) => sid === childRecord!.agySessionId);
+      expect(childPromptCall).toBeDefined();
+      expect(JSON.stringify(childPromptCall![1])).not.toContain(token);
+
+      const compactParts = await call(
+        "live-fork-parent",
+        [...history, user("Summarize the exact code mentioned earlier in one short sentence.")],
+        undefined,
+        { [KIND_HEADER]: "compaction" },
+      );
+      expect(textOf(compactParts)).toContain(token);
+      expect(finishOf(compactParts).finishReason.unified).toBe("stop");
+      expect(forkSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+      for (const sideCall of forkSpy.mock.calls.slice(1)) {
+        expect(sideCall[0]).toBe(parentRecord!.agySessionId);
+      }
+
+      const sidePromptCall = promptSpy.mock.calls.at(-1);
+      expect(sidePromptCall).toBeDefined();
+      expect(sidePromptCall![0]).not.toBe(parentRecord!.agySessionId);
+      expect(sidePromptCall![0]).not.toBe(childRecord!.agySessionId);
+      expect(JSON.stringify(sidePromptCall![1])).not.toContain(token);
+
+      expect(pool.get(SIDE_POOL_KEY)?.agySessionId).toBeUndefined();
+      expect(await Effect.runPromise(store.get("live-fork-parent"))).toEqual(parentRecord);
+    } finally {
+      forkSpy.mockRestore();
+      promptSpy.mockRestore();
+    }
+  });
+
+  it(
+    "resumes a pendingTurn MCP tool session across process restart and preserves cache",
+    { timeout: 240_000 },
+    async () => {
+      const resumeSpy = vi.spyOn(AgyAcpProcess.prototype, "resumeSession");
+      try {
+        const { call, pool, store } = await setupModel();
+        const token = "cobalt-9182";
+        const p1 = [user(`Remember the code ${token}. Reply only with stored.`)];
+        const r1 = await call("live-pending-resume", p1, [echoTool]);
+        expect(finishOf(r1).finishReason.unified).toBe("stop");
+        const r1Text = textOf(r1).trim();
+        const agySid = (await Effect.runPromise(store.get("live-pending-resume")))?.agySessionId;
+        expect(agySid).toBeTruthy();
+
+        const p2: LanguageModelV3CallOptions["prompt"] = [
+          ...p1,
+          { role: "assistant", content: [{ type: "text", text: r1Text }] },
+          user("Call the echo tool with text 'quartz-5501' and wait for its result."),
+        ];
+        const r2 = await call("live-pending-resume", p2, [echoTool]);
+        const toolCall = r2.find((p: any) => p.type === "tool-call" && !p.providerExecuted) as any;
+        expect(toolCall?.toolName).toBe("echo");
+        expect(finishOf(r2).finishReason.unified).toBe("tool-calls");
+        expect((await Effect.runPromise(store.get("live-pending-resume")))?.pendingTurn).toBe(true);
+
+        await pool.get("live-pending-resume")!.proc.dispose();
+
+        const input = typeof toolCall.input === "string" ? JSON.parse(toolCall.input) : toolCall.input;
+        const resultToken = "emerald-9412";
+        const p3: LanguageModelV3CallOptions["prompt"] = [
+          ...p2,
+          {
+            role: "assistant",
+            content: [{ type: "tool-call", toolCallId: toolCall.toolCallId, toolName: "echo", input }],
+          },
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: toolCall.toolCallId,
+                toolName: "echo",
+                output: { type: "text", value: `RESULT:${resultToken}` },
+              },
+            ],
+          },
+          user("Reply with both the code I asked you to remember earlier and the echo result token."),
+        ];
+        const r3 = await call("live-pending-resume", p3, [echoTool]);
+        const finish3 = finishOf(r3);
+        expect(finish3.finishReason.unified).toBe("stop");
+        expect(textOf(r3)).toContain(token);
+        expect(textOf(r3)).toContain(resultToken);
+        expect(resumeSpy).toHaveBeenCalledTimes(1);
+        expect(resumeSpy.mock.calls[0]?.[0]).toBe(agySid);
+        expect(finish3.usage?.inputTokens?.cacheRead ?? 0).toBeGreaterThan(0);
+        const finalRecord = await Effect.runPromise(store.get("live-pending-resume"));
+        expect(finalRecord?.agySessionId).toBe(agySid);
+        expect(finalRecord?.pendingTurn).toBeUndefined();
+      } finally {
+        resumeSpy.mockRestore();
+      }
+    },
+  );
+
+  it(
+    "resumes a session aborted while paused on a pendingTurn MCP tool call across restart",
+    { timeout: 240_000 },
+    async () => {
+      const resumeSpy = vi.spyOn(AgyAcpProcess.prototype, "resumeSession");
+      try {
+        const { call, pool, store } = await setupModel();
+        const session = "live-abort-pending-resume";
+        const token = "amber-7314";
+
+        const p1 = [user(`Remember the code ${token}. Reply only with stored.`)];
+        const r1 = await call(session, p1, [echoTool]);
+        expect(finishOf(r1).finishReason.unified).toBe("stop");
+        const r1Text = textOf(r1).trim();
+        const agySid = (await Effect.runPromise(store.get(session)))?.agySessionId;
+        expect(agySid).toBeTruthy();
+
+        const ac = new AbortController();
+        const p2: LanguageModelV3CallOptions["prompt"] = [
+          ...p1,
+          { role: "assistant", content: [{ type: "text", text: r1Text }] },
+          user("Call the echo tool with text 'quartz-5501' and wait for its result."),
+        ];
+        const r2 = await call(session, p2, [echoTool], undefined, ac.signal);
+        const toolCall = r2.find((p: any) => p.type === "tool-call" && !p.providerExecuted) as any;
+        expect(toolCall?.toolName).toBe("echo");
+        expect(finishOf(r2).finishReason.unified).toBe("tool-calls");
+        expect((await Effect.runPromise(store.get(session)))?.pendingTurn).toBe(true);
+
+        const live = pool.get(session)!;
+        const pausedTurn = live.turn!;
+        ac.abort(new Error("user cancelled while paused"));
+        if (pausedTurn.interruptWrite) await Effect.runPromise(pausedTurn.interruptWrite);
+        await Effect.runPromise(pausedTurn.done.pipe(Effect.timeout(10_000)));
+        expect(pausedTurn.settled).toBeDefined();
+
+        const abortedRecord = await Effect.runPromise(store.get(session));
+        expect(abortedRecord?.interrupted).toBe(true);
+        expect(abortedRecord?.pendingTurn).toBeUndefined();
+
+        await live.proc.dispose();
+
+        const p3: LanguageModelV3CallOptions["prompt"] = [
+          ...p2,
+          user("Never mind the echo tool. Reply only with the code I asked you to remember earlier."),
+        ];
+        const r3 = await call(session, p3, [echoTool]);
+        const finish3 = finishOf(r3);
+        expect(finish3.finishReason.unified).toBe("stop");
+        expect(textOf(r3)).toContain(token);
+        expect(resumeSpy).toHaveBeenCalledTimes(1);
+        expect(resumeSpy.mock.calls[0]?.[0]).toBe(agySid);
+        expect(finish3.usage?.inputTokens?.cacheRead ?? 0).toBeGreaterThan(0);
+        const finalRecord = await Effect.runPromise(store.get(session));
+        expect(finalRecord?.agySessionId).toBe(agySid);
+        expect(finalRecord?.interrupted).toBe(false);
+      } finally {
+        resumeSpy.mockRestore();
+      }
+    },
+  );
+});

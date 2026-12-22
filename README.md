@@ -1,18 +1,18 @@
 # Antigravity CLI for OpenCode
 
-Connect OpenCode to a local `agy` installation through `google-agy-acp`. OpenCode runs tools and checks permissions. The CLI handles Google sign-in and model requests. This fork of [anthonyhaussman/opencode-agy-auth](https://github.com/anthonyhaussman/opencode-agy-auth) is not published to npm.
+Use local `agy` models in OpenCode. OpenCode runs tools and enforces permissions; `agy` handles Google sign-in and model requests.
 
-## Install from this checkout
+## Connect
 
-Use OpenCode 2.6.6, `agy` 1.5.10 or newer, and the Bun version in `package.json`. Remote workspaces aren't supported.
+Use OpenCode 2.6.6, `agy` 1.5.10+ and the Bun version in `package.json`. This [fork](https://github.com/Chasewhip8/opencode-agy-auth) installs from a local checkout.
 
 ```sh
 bun install --frozen-lockfile --ignore-scripts
 bun run build
-agy --version
+agy login
 ```
 
-In `opencode.json`, point `plugins` at the directory containing `dist/`, `agy-plugin/` and `package.json`. Replace any upstream entry.
+In `opencode.json`, replace any upstream entry with the **checkout directory**:
 
 ```json
 {
@@ -20,31 +20,12 @@ In `opencode.json`, point `plugins` at the directory containing `dist/`, `agy-pl
 }
 ```
 
-If OpenCode can't find `agy`, set `OPENCODE_AGY_PATH` to its absolute path in the service environment.
+Choose **Antigravity CLI (ACP)** in `/connect`, then select a model and thinking level in `/models`. Changing levels keeps the conversation. For a Gemini API key or Vertex AI, skip `agy login` and choose that method in `/connect`.
 
-1. For personal or Workspace accounts, run `agy login` in a terminal. OAuth tokens stay with `agy`.
-2. Choose **Antigravity CLI (ACP)** in `/connect`, or run `opencode auth login google-agy-acp`. Alternatives are a Gemini API key (stored by OpenCode, passed as `GEMINI_API_KEY`) or Vertex AI with Application Default Credentials.
-3. Open `/models`. Gemini and Claude thinking levels appear as variants, for example `google-agy-acp/gemini-4-neon#high`. The default is `high` when available, then `medium`, then the lowest available level.
+If OpenCode can’t find `agy`, set `OPENCODE_AGY_PATH` to its absolute path in the service environment.
 
-Changing levels keeps the conversation. Changing accounts, tools, instructions, directories or earlier messages can require replay. Upgrades import eligible 1.6.1 checkpoints without changing the original `sessions.json`. The provider determines cache hits.
+First use installs `opencode-bridge` globally for `agy`. To uninstall, remove the OpenCode entry first, then run `agy plugin uninstall opencode-bridge`. Debug logs (`AGY_ACP_DEBUG=1`) include prompts and tool output.
 
-## Local changes
+## Verify
 
-- First use installs `opencode-bridge` globally for `agy`. All OpenCode instances share that installation; use the same build in each. Remove the OpenCode plugin before running `agy plugin uninstall opencode-bridge`.
-- The bridge listens on loopback with a per-process token. The CLI shares its tool-schema cache across sessions. Files and commands still go through OpenCode permissions.
-- For a tool running longer than 170 seconds, the bridge returns a pending reply and sends the result with the next message. Set `toolTimeout` on the provider request body or `OPENCODE_AGY_TOOL_TIMEOUT_MS` to shorten the wait (1,000–170,000 ms).
-- `AGY_ACP_DEBUG=1` records **prompts and tool output**. `AGY_ACP_DEBUG_FILE` overrides `$XDG_DATA_HOME/opencode/agy-acp/debug.log`.
-
-## Verification
-
-Use Node 24 or 26 with Bun's package scripts:
-
-```sh
-bun run typecheck
-bun run test:coverage
-bun run build
-bun run smoke:node-import
-OPENCODE_BIN=/path/to/opencode bun run smoke:opencode
-```
-
-The OpenCode smoke test uses a temporary home and a fake CLI. Only `AGY_ACP_LIVE=1` enables the live suite, which uses real credentials, installs the global bridge and can incur charges.
+With Node 24 or 26, run `bun run typecheck`, `bun run test:coverage` and `bun run build`. `bun run smoke:opencode` uses a real OpenCode server and a fake CLI. Only `AGY_ACP_LIVE=1` enables tests that use your account and may incur charges.

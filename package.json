@@ -9,9 +9,13 @@
   "type": "module",
   "main": "./dist/index.js",
   "exports": "./dist/index.js",
-  "files": ["dist", "agy-plugin"],
+  "imports": {
+    "#agy-manifest": "./packages/agy/plugin.json"
+  },
+  "files": ["dist", "packages/agy"],
   "scripts": {
-    "build": "bun build index.ts src/acp/sdk-placeholder.ts --outdir dist --entry-naming '[name].[ext]' --target node --format esm --external effect --external 'effect/*' --external @opencode/plugin --external '@opencode/plugin/*'",
+    "build": "bun build packages/opencode/index.ts packages/opencode/provider/sdk-placeholder.ts --outdir dist --entry-naming '[name].[ext]' --target node --format esm --external effect --external 'effect/*' --external @opencode/plugin --external '@opencode/plugin/*'",
+    "format": "prettier --write 'packages/**/*.{ts,mts}' 'test/**/*.{ts,mjs}' vitest.config.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
@@ -19,17 +23,25 @@
     "smoke:opencode": "node test/smoke-opencode.mjs",
     "smoke:node-import": "node -e \"import('./dist/index.js').then(({default:p}) => { if (p.id !== 'google-agy' || typeof p.effect !== 'function') throw new Error('Invalid plugin') })\""
   },
+  "prettier": {
+    "printWidth": 120
+  },
   "dependencies": {
     "@ai-sdk/provider": "3.0.19",
     "@modelcontextprotocol/sdk": "1.32.3",
-    "@opencode/plugin": "2.6.6",
     "@opencode/schema": "2.6.6",
-    "ajv": "8.20.0",
+    "ajv": "8.20.0"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "2.6.6",
     "effect": "4.1.0"
   },
   "devDependencies": {
+    "@opencode/plugin": "2.6.6",
     "@types/node": "26.6.12",
     "@vitest/coverage-v8": "5.1.2",
+    "effect": "4.1.0",
+    "prettier": "3.10.1",
     "typescript": "7.1.2",
     "vitest": "5.1.2"
   }

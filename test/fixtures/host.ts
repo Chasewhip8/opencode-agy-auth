@@ -1,9 +1,10 @@
 import type { Plugin } from "@opencode/plugin/effect";
 import { Effect, Exit, Queue, Scope, Stream } from "effect";
-import { AGY_ACP_PROVIDER_ID } from "../../src/acp/constants";
-import type { AgyAcpLanguageModel, LiveSession } from "../../src/acp/language-model";
-import { AgyProcessPoolRegistry } from "../../src/acp/process";
-import { registerAgyAcpProvider, type RegistrationOptions } from "../../src/acp/register";
+import { ProcessPoolRegistry } from "../../packages/opencode/acp/pool";
+import { AGY_ACP_PROVIDER_ID } from "../../packages/opencode/constants";
+import type { AgyLanguageModel } from "../../packages/opencode/model/language-model";
+import { type RegistrationOptions, registerProvider } from "../../packages/opencode/provider/register";
+import type { LiveSession } from "../../packages/opencode/session/live";
 import { memoryStorage } from "./session-store";
 
 type Hook = (input: unknown) => Effect.Effect<void>;
@@ -24,15 +25,22 @@ export function host(directory = process.cwd()) {
 
   function register(acquire: () => void, release: () => void) {
     const dispose = Effect.sync(release);
-    return Effect.acquireRelease(Effect.sync(() => {
-      acquire();
-      return { dispose };
-    }), () => dispose);
+    return Effect.acquireRelease(
+      Effect.sync(() => {
+        acquire();
+        return { dispose };
+      }),
+      () => dispose,
+    );
   }
   const hook = (name: string, run: Hook, options?: { providerID: string }) =>
-    register(() => hooks.set(name, { run, ...options }), () => hooks.delete(name));
+    register(
+      () => hooks.set(name, { run, ...options }),
+      () => hooks.delete(name),
+    );
   const ctx = {
-    storage, location,
+    storage,
+    location,
     event: { subscribe: () => Stream.fromQueue(events) },
     session: {
       hook,
@@ -51,7 +59,15 @@ export function host(directory = process.cwd()) {
       },
     },
     provider: {
-      transform: (fn: typeof transform) => register(() => { transform = fn; }, () => { transform = undefined; }),
+      transform: (fn: typeof transform) =>
+        register(
+          () => {
+            transform = fn;
+          },
+          () => {
+            transform = undefined;
+          },
+        ),
       reload: () => Effect.sync(() => reloads.push("provider")),
     },
     model: { reload: () => Effect.sync(() => reloads.push("model")) },
@@ -63,17 +79,32 @@ export function host(directory = process.cwd()) {
     return input;
   }
   const run = <A>(effect: Effect.Effect<A, never, Scope.Scope>) => Effect.runPromise(Scope.provide(effect, scope));
-  const poolRegistry = new AgyProcessPoolRegistry<LiveSession>(0);
+  const poolRegistry = new ProcessPoolRegistry<LiveSession>(0);
   return {
-    ctx, map, sessions, statuses, location, hooks, reloads, call, run, poolRegistry,
-    connect(next: Login | undefined) { login = next; },
-    event(type: string, data: unknown = {}, location?: object) { Queue.offerUnsafe(events, { type, data, location }); },
+    ctx,
+    map,
+    sessions,
+    statuses,
+    location,
+    hooks,
+    reloads,
+    call,
+    run,
+    poolRegistry,
+    connect(next: Login | undefined) {
+      login = next;
+    },
+    event(type: string, data: unknown = {}, location?: object) {
+      Queue.offerUnsafe(events, { type, data, location });
+    },
     catalog() {
       const models = new Map<string, Record<string, unknown>>();
       let connection: unknown;
       transform?.({
         get: () => undefined,
-        add: ({ sourceConnection }: { sourceConnection: unknown }) => { connection = sourceConnection; },
+        add: ({ sourceConnection }: { sourceConnection: unknown }) => {
+          connection = sourceConnection;
+        },
         models: {
           update(_: string, id: string, apply: (draft: object) => void) {
             const draft = {};
@@ -86,14 +117,15 @@ export function host(directory = process.cwd()) {
     },
     async model(id: string, agyModelId?: string, options: Record<string, unknown> = {}) {
       const event = {
-        model: { providerID: AGY_ACP_PROVIDER_ID, settings: { agyModelId } }, options,
-        sdk: undefined as { languageModel(id: string): AgyAcpLanguageModel } | undefined,
+        model: { providerID: AGY_ACP_PROVIDER_ID, settings: { agyModelId } },
+        options,
+        sdk: undefined as { languageModel(id: string): AgyLanguageModel } | undefined,
       };
       await call("sdk", event);
       return event.sdk!.languageModel(id);
     },
     async start(options: RegistrationOptions = {}) {
-      const deps = await run(registerAgyAcpProvider(ctx, { poolRegistry, ...options }));
+      const deps = await run(registerProvider(ctx, { poolRegistry, ...options }));
       if (!deps) throw new Error("No local provider");
       return deps;
     },

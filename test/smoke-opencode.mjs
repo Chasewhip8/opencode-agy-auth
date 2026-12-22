@@ -27,14 +27,25 @@ const barrier = createServer((_, res) => {
 async function run(levels) {
   const signal = AbortSignal.timeout(45000);
   const server = spawn(process.env.OPENCODE_BIN ?? "opencode", ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
-    cwd: home, stdio: ["ignore", "pipe", "pipe"],
+    cwd: home,
+    stdio: ["ignore", "pipe", "pipe"],
     env: {
-      HOME: home, PATH: `${dir}:${process.env.PATH}`, TMPDIR: join(dir, "tmp"),
-      XDG_CONFIG_HOME: join(dir, "config"), XDG_STATE_HOME: join(dir, "state"), XDG_DATA_HOME: join(dir, "data"),
-      XDG_RUNTIME_DIR: join(dir, "run"), XDG_CACHE_HOME: join(dir, "cache"),
-      OPENCODE_CONFIG: join(dir, "opencode.json"), OPENCODE_PASSWORD: password, OPENCODE_CONFIG_PROJECT_DISABLE: "1",
-      OPENCODE_DISABLE_MODELS_FETCH: "1", OPENCODE_DISABLE_FILEWATCHER: "1", OPENCODE_DISABLE_FFF: "1",
-      OPENCODE_DISABLE_CLAUDE_CODE: "1", OPENCODE_AGY_PATH: cli,
+      HOME: home,
+      PATH: `${dir}:${process.env.PATH}`,
+      TMPDIR: join(dir, "tmp"),
+      XDG_CONFIG_HOME: join(dir, "config"),
+      XDG_STATE_HOME: join(dir, "state"),
+      XDG_DATA_HOME: join(dir, "data"),
+      XDG_RUNTIME_DIR: join(dir, "run"),
+      XDG_CACHE_HOME: join(dir, "cache"),
+      OPENCODE_CONFIG: join(dir, "opencode.json"),
+      OPENCODE_PASSWORD: password,
+      OPENCODE_CONFIG_PROJECT_DISABLE: "1",
+      OPENCODE_DISABLE_MODELS_FETCH: "1",
+      OPENCODE_DISABLE_FILEWATCHER: "1",
+      OPENCODE_DISABLE_FFF: "1",
+      OPENCODE_DISABLE_CLAUDE_CODE: "1",
+      OPENCODE_AGY_PATH: cli,
       TEST_AGY_BARRIER: `http://127.0.0.1:${barrier.address().port}`,
     },
   });
@@ -57,8 +68,13 @@ async function run(levels) {
       const target = new URL(`/api/${path}`, url);
       target.searchParams.set("location[directory]", directory);
       const res = await fetch(target, {
-        signal, method: body ? "POST" : "GET", body: body && JSON.stringify(body),
-        headers: { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`, "content-type": "application/json" },
+        signal,
+        method: body ? "POST" : "GET",
+        body: body && JSON.stringify(body),
+        headers: {
+          authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`,
+          "content-type": "application/json",
+        },
       });
       const text = await res.text();
       assert(res.ok, `${path} ${res.status}: ${text.slice(0, 600)}`);
@@ -76,39 +92,55 @@ async function run(levels) {
     await ready(projects[0]);
     if (!projects[0].session) {
       await api(projects[0].directory, "credential", {
-        integrationID: providerID, activate: true, value: { type: "external", methodID: "oauth-personal" },
+        integrationID: providerID,
+        activate: true,
+        value: { type: "external", methodID: "oauth-personal" },
       });
     }
     await Promise.all(projects.map(ready));
     for (const variant of levels) {
-      await Promise.all(projects.map(async (project) => {
-        const { directory } = project;
-        const model = { providerID, id, ...(variant && { variant }) };
-        const first = !project.session;
-        if (first) {
-          const models = (await api(directory, "model")).filter((m) => m.providerID === providerID);
-          assert.deepEqual(models.map((m) => m.id), [id]);
-          assert.deepEqual(models[0].variants.map((v) => v.id), ["low", "medium", "high", "xhigh"]);
-          assert.equal(models[0].experimental.defaultVariant, "high");
-          project.session = (await api(directory, "session", { location: { directory }, title: "Test", model })).id;
-        } else {
-          await api(directory, `session/${project.session}/model`, { model });
-        }
-        const session = `session/${project.session}`;
-        const text = randomUUID();
-        await api(directory, `${session}/prompt`, { text });
-        await api(directory, `experimental/${session}/wait`, {});
-        const calls = readFileSync(join(home, "calls"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-        const turn = calls.filter((c) => c.cwd === directory && c.method === "session/prompt").at(-1);
-        assert.deepEqual(turn?.prompt, [{ type: "text", text }]);
-        assert.equal(turn.currentModelId, `${id}-${variant ?? "high"}`);
-        project.conversation ??= turn.sessionId;
-        assert.equal(turn.sessionId, project.conversation);
-        const messages = await api(directory, `${session}/message`);
-        const last = messages.filter((m) => m.type === "assistant").sort((a, b) => a.time.created - b.time.created).at(-1);
-        assert.deepEqual(last.model, { variant: "default", ...model });
-        assert.equal(last.tokens.cache.read, first ? 0 : 4096);
-      }));
+      await Promise.all(
+        projects.map(async (project) => {
+          const { directory } = project;
+          const model = { providerID, id, ...(variant && { variant }) };
+          const first = !project.session;
+          if (first) {
+            const models = (await api(directory, "model")).filter((m) => m.providerID === providerID);
+            assert.deepEqual(
+              models.map((m) => m.id),
+              [id],
+            );
+            assert.deepEqual(
+              models[0].variants.map((v) => v.id),
+              ["low", "medium", "high", "xhigh"],
+            );
+            assert.equal(models[0].experimental.defaultVariant, "high");
+            project.session = (await api(directory, "session", { location: { directory }, title: "Test", model })).id;
+          } else {
+            await api(directory, `session/${project.session}/model`, { model });
+          }
+          const session = `session/${project.session}`;
+          const text = randomUUID();
+          await api(directory, `${session}/prompt`, { text });
+          await api(directory, `experimental/${session}/wait`, {});
+          const calls = readFileSync(join(home, "calls"), "utf8")
+            .trim()
+            .split("\n")
+            .map((l) => JSON.parse(l));
+          const turn = calls.filter((c) => c.cwd === directory && c.method === "session/prompt").at(-1);
+          assert.deepEqual(turn?.prompt, [{ type: "text", text }]);
+          assert.equal(turn.currentModelId, `${id}-${variant ?? "high"}`);
+          project.conversation ??= turn.sessionId;
+          assert.equal(turn.sessionId, project.conversation);
+          const messages = await api(directory, `${session}/message`);
+          const last = messages
+            .filter((m) => m.type === "assistant")
+            .sort((a, b) => a.time.created - b.time.created)
+            .at(-1);
+          assert.deepEqual(last.model, { variant: "default", ...model });
+          assert.equal(last.tokens.cache.read, first ? 0 : 4096);
+        }),
+      );
     }
   } catch (error) {
     console.error(output.slice(-1400));
@@ -124,15 +156,22 @@ async function run(levels) {
 try {
   for (const name of ["tmp", "config", "state", "run", "data", "cache", "bundle"]) mkdirSync(join(dir, name));
   for (const { directory } of projects) mkdirSync(directory, { recursive: true });
-  for (const path of ["package.json", "dist", "agy-plugin"]) cpSync(path, join(plugin, path), { recursive: true });
+  const { files } = JSON.parse(readFileSync("package.json", "utf8"));
+  for (const path of ["package.json", ...files]) cpSync(path, join(plugin, path), { recursive: true });
   cpSync("test/fixtures/smoke-agy.mjs", cli);
   chmodSync(cli, 0o700);
-  writeFileSync(join(dir, "opencode.json"), JSON.stringify({ plugins: ["-opencode.browser", pathToFileURL(plugin).href] }));
+  writeFileSync(
+    join(dir, "opencode.json"),
+    JSON.stringify({ plugins: ["-opencode.browser", pathToFileURL(plugin).href] }),
+  );
   barrier.listen(0, "127.0.0.1");
   await once(barrier, "listening");
   await run([undefined, "xhigh"]);
   await run(["high", "low", "medium"]);
-  const calls = readFileSync(join(home, "calls"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const calls = readFileSync(join(home, "calls"), "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
   assert.equal(new Set(projects.map((p) => p.conversation)).size, projects.length);
   for (const project of projects) {
     const own = calls.filter((c) => c.cwd === project.directory);

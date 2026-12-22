@@ -1,10 +1,11 @@
-import { existsSync, mkdtempSync, readFileSync, statSync } from "node:fs";
-import os from "node:os";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { createAgyDebugLog } from "../../src/acp/debug";
+import { createAgyDebugLog } from "../../packages/opencode/acp/debug";
 
-const tmp = () => mkdtempSync(path.join(os.tmpdir(), "agy-debug-"));
+import { tempDir } from "../fixtures/temp-dir";
+
+const tmp = () => tempDir("agy-debug-");
 
 describe("createAgyDebugLog", () => {
   it("is disabled unless AGY_ACP_DEBUG=1", () => {

@@ -1,6 +1,6 @@
 import { Effect, Exit, Scope } from "effect";
 import { onTestFinished } from "vitest";
-import { McpBridge } from "../../src/acp/mcp-bridge";
+import { McpBridge } from "../../packages/opencode/bridge/server";
 
 export async function startBridge(options: Parameters<typeof McpBridge.acquire>[0]) {
   const scope = Scope.makeUnsafe();

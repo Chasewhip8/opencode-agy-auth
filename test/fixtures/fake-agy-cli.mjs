@@ -25,7 +25,11 @@ if (group !== "plugin") {
   process.exit(2);
 }
 if (cmd === "list") {
-  process.stdout.write(load().map((p) => `${p}\n`).join(""));
+  process.stdout.write(
+    load()
+      .map((p) => `${p}\n`)
+      .join(""),
+  );
 } else if (cmd === "install") {
   if (process.env.FAKE_AGY_INSTALL_FAIL === "1") {
     process.stderr.write("install failed\n");

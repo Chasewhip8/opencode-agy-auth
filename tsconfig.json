@@ -20,5 +20,5 @@
     "forceConsistentCasingInFileNames": true,
     "types": ["node"]
   },
-  "include": ["index.ts", "src/**/*.ts", "agy-plugin/**/*.mts", "test/**/*.ts", "vitest.config.ts"]
+  "include": ["packages/**/*.ts", "packages/**/*.mts", "test/**/*.ts", "vitest.config.ts"]
 }

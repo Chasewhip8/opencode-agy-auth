@@ -11,8 +11,7 @@ export default defineConfig({
     coverage: {
       provider: "v8",
       reporter: ["text", "json", "lcov"],
-      include: ["src/**/*.ts"],
-      exclude: ["src/**/*.d.ts"],
+      include: ["packages/opencode/**/*.ts"],
       thresholds: {
         lines: 95,
         functions: 95,
