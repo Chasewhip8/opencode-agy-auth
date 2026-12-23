@@ -24,6 +24,8 @@ Choose **Antigravity CLI (ACP)** in `/connect`, then select a model and thinking
 
 If OpenCode can’t find `agy`, set `OPENCODE_AGY_PATH` to its absolute path in the service environment.
 
+If the Google login `authenticate` step stalls during chat startup, the plugin closes the process after the 60-second startup deadline. It waits 2–5 seconds, then tries one fresh process with a 15-second deadline. This happens before opening or resuming a session; it never resends a prompt or tool call. Explicit sign-in errors are returned immediately. Once generation starts, `agy` handles stream retries.
+
 First use installs `opencode-bridge` globally for `agy`. To uninstall, remove the OpenCode entry first, then run `agy plugin uninstall opencode-bridge`. Debug logs (`AGY_ACP_DEBUG=1`) include prompts and tool output.
 
 ## Verify

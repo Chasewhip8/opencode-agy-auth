@@ -19,6 +19,7 @@ import {
   CANCEL_SETTLE_TIMEOUT_MS,
   CANCELLED_TEXT,
   MCP_SOFT_TIMEOUT_MS,
+  STARTUP_TIMEOUT_MS,
 } from "../constants";
 import { AgyAcpError, BRIDGE_NOT_CONNECTED_TEXT, classifyAgyError } from "../errors";
 import type { SessionRecord, SessionStoreLike } from "./record";
@@ -133,9 +134,10 @@ export class LiveSession implements PoolEntry {
     deps: SessionDependencies,
     config: LiveSessionConfig,
     start: SessionStart,
+    startupTimeoutMs = STARTUP_TIMEOUT_MS,
   ) {
     const scope = yield* Scope.make();
-    return yield* LiveSession.start(deps, config, start, scope).pipe(
+    return yield* LiveSession.start(deps, config, start, scope, startupTimeoutMs).pipe(
       Scope.provide(scope),
       Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
     );
@@ -146,6 +148,7 @@ export class LiveSession implements PoolEntry {
     config: LiveSessionConfig,
     start: SessionStart,
     scope: Scope.Closeable,
+    startupTimeoutMs: number,
   ) {
     const binaryPath = yield* deps
       .ensurePlugin()
@@ -181,6 +184,7 @@ export class LiveSession implements PoolEntry {
         cwd: config.session.cwd,
         env: buildAgyEnv(deps.env, config.auth, bridge),
         authMethod: config.auth.method,
+        startupTimeoutMs,
         ...(deps.idleTimeoutMs !== undefined && { idleTimeoutMs: deps.idleTimeoutMs }),
         ...(deps.controlTimeoutMs !== undefined && { controlTimeoutMs: deps.controlTimeoutMs }),
       }).pipe(Effect.tapError(reportAuthFailure)),

@@ -1,4 +1,5 @@
-import { Effect } from "effect";
+import { Effect, Random } from "effect";
+import { StartupTimeout } from "../acp/process";
 import { type CatalogModel, previousModelSystems } from "../provider/variants";
 import { cancelAndSettle, discardSession, LiveSession, type SessionStart } from "../session/live";
 import { fingerprintOf, renderToolIndex } from "../session/prompt";
@@ -9,6 +10,10 @@ import { markInterrupted, runStep } from "./step";
 
 type Continuation = Extract<SyncDecision, { kind: "continue" }>;
 type Prefix = { system: string; fingerprint: string };
+
+// Normal cached OAuth handshakes finish in about a second. Allow one fresh
+// connection, not another full minute of waiting on an unavailable backend.
+const RETRY_STARTUP_MS = 15_000;
 
 function withBusySession<A, E>(live: LiveSession, work: Effect.Effect<A, E>) {
   return Effect.acquireUseRelease(
@@ -75,7 +80,7 @@ const acquirePrimary = Effect.fnUntraced(function* (
     prefix = current;
   }
 
-  const create = Effect.suspend(() => {
+  function create(startupTimeoutMs?: number) {
     const index = renderToolIndex(tools);
     function settings({ system, fingerprint }: Prefix) {
       const append = [system, index].filter(Boolean).join("\n\n");
@@ -92,9 +97,39 @@ const acquirePrimary = Effect.fnUntraced(function* (
         ...(prefix !== current && { fresh: settings(current) }),
       },
       start,
+      startupTimeoutMs,
     );
-  });
-  const { value: live, created } = yield* deps.pool.acquire(key, prefix.fingerprint, create);
+  }
+  // Only our local deadline before session setup is safe to retry. The failed
+  // slot has closed its process and bridge; the caller owns the wait between starts.
+  const acquire = (startupTimeoutMs?: number) => {
+    const startup = Effect.suspend(() => create(startupTimeoutMs));
+    return deps.pool.acquire(key, prefix.fingerprint, startup);
+  };
+  const { value: live, created } = yield* acquire().pipe(
+    Effect.catchIf(
+      (error) =>
+        error instanceof StartupTimeout &&
+        error.phase === "authenticate" &&
+        (auth.method === "oauth-personal" || auth.method === "oauth-business"),
+      Effect.fnUntraced(function* (error) {
+        const delay = yield* Random.nextIntBetween(2_000, 5_000);
+        deps.log("warn", `${error.message}; retrying startup once in ${delay}ms`);
+        yield* Effect.sleep(delay);
+        const { identity, method, epoch } = yield* deps.auth();
+        if (identity !== auth.identity || method !== auth.method || epoch !== auth.epoch) {
+          return yield* Effect.fail(new Error("agy connection changed during startup; try the active connection"));
+        }
+        return yield* acquire(RETRY_STARTUP_MS).pipe(
+          Effect.mapError((failure) =>
+            failure instanceof StartupTimeout
+              ? new Error(`${failure.message} on retry. No prompt was sent; try again later.`)
+              : failure,
+          ),
+        );
+      }),
+    ),
+  );
   return { live, created, record };
 });
 

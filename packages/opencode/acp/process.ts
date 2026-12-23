@@ -69,24 +69,33 @@ export class SessionSelectionError extends Error {
   }
 }
 
-const handshake = Effect.fnUntraced(function* (conn: JsonRpcConnection, authMethod: AgyAuthMethod | undefined) {
+export class StartupTimeout extends Error {
+  constructor(
+    readonly phase: "initialize" | "authenticate",
+    timeoutMs: number,
+  ) {
+    super(`agy acp did not start within ${timeoutMs}ms (waiting for ${phase})`);
+    this.name = "StartupTimeout";
+  }
+}
+
+const initialize = Effect.fnUntraced(function* (conn: JsonRpcConnection) {
   const result = yield* conn.request("initialize", {
     protocolVersion: 1,
     clientCapabilities: {},
     clientInfo: { name: "opencode-agy-acp", version },
   });
-  const initialized = yield* decodeInitialize(result);
-  if (authMethod) {
-    // agy 1.5.29 unified both Google logins under oauth-personal.
-    const methods = initialized.authMethods;
-    const unifiedLogin =
-      authMethod === "oauth-business" &&
-      methods?.some((method) => method.id === "oauth-personal") &&
-      !methods.some((method) => method.id === "oauth-business");
-    yield* conn.request("authenticate", { methodId: unifiedLogin ? "oauth-personal" : authMethod });
-  }
-  return initialized;
+  return yield* decodeInitialize(result);
 });
+
+function loginMethod(authMethod: AgyAuthMethod, { authMethods: methods }: AcpInitializeResult) {
+  // agy 1.5.29 unified both Google logins under oauth-personal.
+  const unifiedLogin =
+    authMethod === "oauth-business" &&
+    methods?.some((method) => method.id === "oauth-personal") &&
+    !methods.some((method) => method.id === "oauth-business");
+  return unifiedLogin ? "oauth-personal" : authMethod;
+}
 
 type UpdateHandler = (update: AcpSessionUpdate) => void;
 type PermissionHandler = (request: AcpPermissionRequest) => AcpPermissionResponse | Promise<AcpPermissionResponse>;
@@ -159,10 +168,18 @@ export class AgyAcpProcess {
     );
 
     const startupMs = opts.startupTimeoutMs ?? STARTUP_TIMEOUT_MS;
-    proc.initializeResult = yield* handshake(conn, opts.authMethod).pipe(
+    let phase: StartupTimeout["phase"] = "initialize";
+    proc.initializeResult = yield* Effect.gen(function* () {
+      const initialized = yield* initialize(conn);
+      if (opts.authMethod) {
+        phase = "authenticate";
+        yield* conn.request("authenticate", { methodId: loginMethod(opts.authMethod, initialized) });
+      }
+      return initialized;
+    }).pipe(
       Effect.timeoutOrElse({
         duration: startupMs,
-        orElse: () => Effect.fail(new Error(`agy acp did not start within ${startupMs}ms`)),
+        orElse: () => Effect.fail(new StartupTimeout(phase, startupMs)),
       }),
       Effect.interruptible,
     );
