@@ -29,6 +29,17 @@ interface ExpectedCall {
 type WaitingCall = { kind: "waiting"; callId: string; result: Deferred.Deferred<ToolOutcome> };
 type Entry = ExpectedCall | WaitingCall | { kind: "late" };
 
+// A late envelope can complete after a later sibling. Only reorder the calls
+// still waiting together, never entries already handed off to OpenCode.
+export function orderWaiting<T>(entries: Map<string, T>, ids: readonly string[]) {
+  for (const id of ids) {
+    const entry = entries.get(id);
+    if (entry === undefined) continue;
+    entries.delete(id);
+    entries.set(id, entry);
+  }
+}
+
 export class PendingTools {
   private readonly entries = new Map<string, Entry>();
   private late: LateResult[] = [];
@@ -48,13 +59,14 @@ export class PendingTools {
     return this.entries.has(callId);
   }
 
-  expect(call: BridgeCall): void {
+  expect(call: BridgeCall, waiting?: readonly string[]): void {
     this.entries.set(call.callId, {
       kind: "expected",
       callId: call.callId,
       toolName: call.toolName,
       canon: canonical(stripToolSummary(call.input)),
     });
+    if (waiting) orderWaiting(this.entries, waiting);
   }
 
   // MCP tools/call doesn't carry the ACP call ID.
@@ -123,6 +135,14 @@ export class PendingTools {
 
   drop(callId: string): boolean {
     return this.entries.get(callId)?.kind === "expected" && this.entries.delete(callId);
+  }
+
+  withdraw(callId: string): void {
+    const entry = this.entries.get(callId);
+    this.entries.delete(callId);
+    if (entry?.kind === "waiting") {
+      Deferred.doneUnsafe(entry.result, Effect.succeed({ text: "agy ended the call before execution", isError: true }));
+    }
   }
 
   resolveBatch(results: readonly ToolResult[]): ToolResult[] {

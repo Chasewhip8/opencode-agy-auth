@@ -368,11 +368,10 @@ describe("violations", () => {
     expect(ev.parts.some((p) => p.type === "tool-call")).toBe(false);
   });
 
-  it("treats call_mcp_tool without a server as violation", () => {
-    expect(classifyToolCall({ toolCallId: "x", name: "call_mcp_tool", rawInput: "bad" })).toEqual({
-      kind: "violation",
-      toolName: "call_mcp_tool",
-    });
+  it("does not treat a malformed MCP envelope as a native tool or emit a call", () => {
+    const m = new StreamMapper();
+    const event = m.map({ sessionUpdate: "tool_call", toolCallId: "x", name: "call_mcp_tool", rawInput: "bad" });
+    expect(event).toEqual({ parts: [] });
   });
 });
 

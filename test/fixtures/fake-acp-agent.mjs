@@ -97,10 +97,10 @@ function sessionUpdate(sessionId, update) {
   send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
 }
 
-async function permission(sessionId, toolCallId) {
+async function permission(sessionId, toolCallId, fields) {
   const res = await agentRequest("session/request_permission", {
     sessionId,
-    toolCall: { toolCallId },
+    toolCall: { toolCallId, ...fields },
     options: [
       { optionId: "allow", name: "Allow", kind: "allow_once" },
       { optionId: "deny", name: "Deny", kind: "reject_once" },
@@ -122,17 +122,24 @@ async function runCallMcps(sessionId, calls) {
       name: "call_mcp_tool",
       title: `MCP Tool ${callMcp.tool}`,
       kind: "execute",
-      rawInput: {
-        ServerName: callMcp.serverName ?? BRIDGE_SERVER_NAME,
-        ToolName: callMcp.tool,
-        Arguments: { ...args, toolSummary: "x" },
-        toolSummary: "x",
-      },
+      rawInput: Object.hasOwn(callMcp, "announcement")
+        ? callMcp.announcement
+        : {
+            ServerName: callMcp.serverName ?? BRIDGE_SERVER_NAME,
+            ToolName: callMcp.tool,
+            Arguments: { ...args, toolSummary: "x" },
+            toolSummary: "x",
+          },
     });
   }
+  for (const { callMcp, toolCallId } of prepared) {
+    for (const update of callMcp.updates ?? []) {
+      sessionUpdate(sessionId, { sessionUpdate: "tool_call_update", toolCallId, ...update });
+    }
+  }
   const choices = [];
-  for (const { toolCallId } of prepared) {
-    const choice = await permission(sessionId, toolCallId);
+  for (const { callMcp, toolCallId } of prepared) {
+    const choice = await permission(sessionId, toolCallId, callMcp.permission);
     if (choice === "cancelled") return true;
     choices.push(choice);
   }
@@ -173,6 +180,7 @@ async function runToolCall(sessionId, toolCall) {
 }
 
 async function runRound(sessionId, round) {
+  if (round.earlyPermission) await permission(sessionId, round.earlyPermission.toolCallId, round.earlyPermission);
   for (const n of round.notify ?? []) send({ jsonrpc: "2.0", method: n.method, params: n.params });
   let cancelled = false;
   if (round.callMcp) cancelled = await runCallMcps(sessionId, [round.callMcp]);

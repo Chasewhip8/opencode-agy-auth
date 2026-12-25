@@ -7,7 +7,7 @@ import { Ajv, type ValidateFunction } from "ajv";
 import { Deferred, Effect, ScopedRef } from "effect";
 import { AGY_PLUGIN_NAME, CANCELLED_TEXT, TOOL_REMOVED_TEXT } from "../constants";
 import type { PendingTools } from "./pending";
-import { stripToolSummary } from "./permission";
+import { type BridgeCall, stripToolSummary } from "./permission";
 import { toolSignature } from "./signature";
 
 export interface BridgeToolDef {
@@ -82,6 +82,15 @@ export class McpBridge {
 
   setActiveTools(names: ReadonlySet<string>): void {
     this.activeTools = new Set(names);
+  }
+
+  accepts({ toolName, input }: BridgeCall): boolean {
+    const validate = this.validators.get(toolName);
+    return this.opts.tools.some((tool) => tool.name === toolName) && (!validate || !!validate(input));
+  }
+
+  isActive(name: string): boolean {
+    return this.activeTools.has(name);
   }
 
   private listTools() {

@@ -107,13 +107,19 @@ export class StreamMapper {
 
   private toolCall(tc: AcpToolCall): MappedEvent {
     if (this.seen.has(tc.toolCallId)) return { parts: [] };
-    this.seen.add(tc.toolCallId);
     const cls = classifyToolCall(tc);
     const parts = this.flush();
+    // An incomplete MCP announcement is not a native tool invocation. Only
+    // consume its ID once a full snapshot arrives or the call is terminal.
+    const terminal = tc.status === "failed" || tc.status === "completed";
+    if (cls.kind !== "incomplete-mcp" || terminal) this.seen.add(tc.toolCallId);
     switch (cls.kind) {
+      case "incomplete-mcp":
+        return { parts };
       case "violation":
         return { parts, violation: { toolName: cls.toolName } };
       case "bridge":
+        if (terminal) return { parts };
         parts.push({
           type: "tool-call",
           toolCallId: tc.toolCallId,

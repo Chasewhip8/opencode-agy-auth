@@ -1,7 +1,10 @@
 import type { LanguageModelV3StreamPart as Part } from "@ai-sdk/provider";
 import { Effect, type Exit, Latch } from "effect";
-import type { AcpSessionUpdate, PromptResult } from "../acp/wire";
-import type { PendingTools } from "../bridge/pending";
+import type { AcpSessionUpdate, AcpToolCall, PromptResult } from "../acp/wire";
+import { orderWaiting, type PendingTools } from "../bridge/pending";
+import { refineMcpCall } from "../bridge/permission";
+import type { McpBridge } from "../bridge/server";
+import { BRIDGE_TOOL_NAME } from "../constants";
 import type { Output } from "../model/output";
 import { StreamMapper } from "../model/stream";
 import { TurnUsage } from "./usage";
@@ -20,6 +23,10 @@ export class LiveTurn {
   private readonly queue: TurnEvent[] = [];
   private readonly signal = Latch.makeUnsafe();
   private readonly parked = new Set<string>();
+  // Only this prompt's announcements can authorize a handoff. A null entry
+  // closes the ID against late updates, duplicate requests and replays.
+  private readonly calls = new Map<string, AcpToolCall | null>();
+  private acceptingCalls = true;
   private readonly mapper: StreamMapper;
   readonly pendingBridgeParts = new Map<string, Part>();
   readonly usage = new TurnUsage();
@@ -79,23 +86,74 @@ export class LiveTurn {
     }
   }
 
-  // agy can abandon advertised calls before permission or MCP claim.
-  private dropUnclaimed(id: string, pending: PendingTools) {
-    if (this.parked.has(id) || !this.pendingBridgeParts.delete(id)) return;
-    pending.drop(id);
-    this.flushParked();
-  }
-
   finishCalls(pending: PendingTools) {
-    for (const id of this.pendingBridgeParts.keys()) this.dropUnclaimed(id, pending);
+    this.acceptingCalls = false;
+    this.calls.clear();
+    // agy can abandon advertised calls before permission or MCP claim.
+    for (const id of this.pendingBridgeParts.keys()) {
+      if (!this.parked.has(id)) {
+        this.pendingBridgeParts.delete(id);
+        pending.drop(id);
+      }
+    }
+    this.flushParked();
     for (const id of this.parked) pending.abandonById(id);
   }
 
-  receive(update: AcpSessionUpdate, pending: PendingTools, role: "primary" | "side") {
-    const terminal =
-      (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") &&
-      (update.status === "failed" || update.status === "completed");
-    if (terminal && update.sessionUpdate === "tool_call_update") this.dropUnclaimed(update.toolCallId, pending);
+  permissionCall(request: AcpToolCall) {
+    const previous = this.calls.get(request.toolCallId);
+    if (!previous || this.parked.has(request.toolCallId) || this.aborted !== undefined || this.settled) return;
+    if (request.status === "failed" || request.status === "completed") return;
+    if (previous.name !== BRIDGE_TOOL_NAME) return previous;
+    if (!this.acceptingCalls) return;
+    return refineMcpCall(previous, request);
+  }
+
+  approveCall(call: AcpToolCall, pending: PendingTools, bridge: McpBridge) {
+    const id = call.toolCallId;
+    // A full permission snapshot may be the first usable envelope.
+    if (!this.pendingBridgeParts.has(id)) this.receive({ ...call, sessionUpdate: "tool_call" }, pending, bridge);
+    if (this.pendingBridgeParts.has(id)) this.park(id);
+  }
+
+  closeCall(id: string, pending: PendingTools) {
+    this.calls.set(id, null);
+    // A permission or MCP claim can arrive before an earlier sibling parks.
+    // Never dispatch a call that went terminal while it was still waiting.
+    const queued = this.queue.findIndex(
+      (e) => e.kind === "bridge" && e.part.type === "tool-call" && e.part.toolCallId === id,
+    );
+    if (queued !== -1) this.queue.splice(queued, 1);
+    if (this.pendingBridgeParts.delete(id) || queued !== -1) {
+      this.parked.delete(id);
+      pending.withdraw(id);
+      this.flushParked();
+    }
+    this.wake();
+  }
+
+  receive(update: AcpSessionUpdate, pending: PendingTools, bridge: McpBridge | undefined) {
+    let refined = false;
+    if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+      if (!this.acceptingCalls) return;
+      const id = update.toolCallId;
+      const previous = this.calls.get(id);
+      if (update.status === "failed" || update.status === "completed") {
+        this.closeCall(id, pending);
+      } else if (previous === null) {
+        return;
+      } else if (previous?.name === BRIDGE_TOOL_NAME) {
+        const call = refineMcpCall(previous, update);
+        if (!call) return this.closeCall(id, pending);
+        // An update may complete an announcement. The mapper deduplicates
+        // already-emitted calls and never queues an incomplete one.
+        update = { ...call, sessionUpdate: "tool_call" };
+        this.calls.set(id, call);
+        refined = true;
+      } else if (update.sessionUpdate === "tool_call" && !previous) {
+        this.calls.set(id, update);
+      }
+    }
     if (update.sessionUpdate === "usage_update") this.usage.observe(update);
     const { parts, bridgeCall, violation } = this.mapper.map(update);
     for (const part of parts) {
@@ -103,12 +161,21 @@ export class LiveTurn {
         this.queue.push({ kind: "part", part });
         continue;
       }
-      if (role === "side" || terminal) continue;
-      pending.expect(bridgeCall);
+      // A removed tool still gets its MCP error, but is never dispatched.
+      if (!bridge?.isActive(bridgeCall.toolName) || !bridge.accepts(bridgeCall)) continue;
       this.pendingBridgeParts.set(bridgeCall.callId, part);
+      const waiting =
+        refined && this.pendingBridgeParts.size > 1
+          ? [...this.calls.keys()].filter((id) => this.pendingBridgeParts.has(id))
+          : undefined;
+      if (waiting) orderWaiting(this.pendingBridgeParts, waiting);
+      pending.expect(bridgeCall, waiting);
       this.flushParked();
     }
-    if (violation) this.queue.push({ kind: "violation", toolName: violation.toolName });
+    if (violation) {
+      this.acceptingCalls = false;
+      this.queue.push({ kind: "violation", toolName: violation.toolName });
+    }
     this.wake();
     return violation;
   }

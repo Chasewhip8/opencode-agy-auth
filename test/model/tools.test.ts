@@ -73,14 +73,172 @@ const DENIED_BATCH = {
 };
 
 describe("AgyLanguageModel bridge calls", () => {
-  it("delivers an OpenCode tool result through the bridge", async () => {
+  const target = { ServerName: "opencode-bridge_bridge", ToolName: "read" };
+  const input = (path: string) => ({ ...target, Arguments: { path } });
+
+  it("ignores incomplete and terminal wrappers without cancelling or stalling a valid call", async () => {
     const h = harness([
       INIT,
       AUTH,
       NEW,
       {
         expect: "session/prompt",
-        callMcp: readCall("t1", "a"),
+        notify: [
+          toolUpdate({ sessionUpdate: "tool_call", toolCallId: "missing", name: "call_mcp_tool" }),
+          toolUpdate({ sessionUpdate: "tool_call", toolCallId: "done", name: "call_mcp_tool", status: "failed" }),
+          bridgeToolCall("done", "stale"),
+        ],
+        callMcp: readCall("good", "a"),
+        notifyAfter: [chunk("done")],
+        reply: END,
+      },
+    ]);
+    const history = [user("read a")];
+    const first = await run(h, opts(history, { tools: [READ_TOOL] }));
+    expect(errorsOf(first)).toEqual([]);
+    expect(first.filter((p) => p.type === "tool-call").map((p) => p.toolCallId)).toEqual(["good"]);
+    const second = await run(
+      h,
+      opts([...history, assistantCall("good", { path: "a" }), toolResult("good", "A")], { tools: [READ_TOOL] }),
+    );
+    expect(textOf(second)).toBe("done");
+    expect(bridgeTexts(h)).toEqual(["A"]);
+    expect(h.recv("session/cancel")).toEqual([]);
+    expect(h.deps.pool.get("ses-1")!.pending.size).toBe(0);
+  });
+
+  const detail = { rawInput: input("a") };
+  it.each([
+    ["update", { updates: [detail, detail] }],
+    ["permission", { permission: detail }],
+    ["duplicate", { updates: [{ ...detail, sessionUpdate: "tool_call", name: "call_mcp_tool" }, detail] }],
+  ] as const)("recovers a partial wrapper once from a complete %s", async (_, completion) => {
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: {
+          ...readCall("t1", "a"),
+          announcement: { ServerName: target.ServerName },
+          ...completion,
+        },
+        notifyAfter: [chunk("done")],
+        reply: END,
+      },
+    ]);
+    const history = [user("read a")];
+    const first = await run(h, opts(history, { tools: [READ_TOOL] }));
+    expect(errorsOf(first)).toEqual([]);
+    expect(first.filter((p) => p.type === "tool-call")).toEqual([
+      { type: "tool-call", toolCallId: "t1", toolName: "read", input: '{"path":"a"}' },
+    ]);
+    const second = await run(
+      h,
+      opts([...history, assistantCall("t1", { path: "a" }), toolResult("t1", "A")], { tools: [READ_TOOL] }),
+    );
+    expect(textOf(second)).toBe("done");
+    expect(bridgeTexts(h)).toEqual(["A"]);
+    expect(permissionReplies(h)).toEqual([{ outcome: "selected", optionId: "allow" }]);
+  });
+
+  it("rejects incomplete, conflicting, terminal and unknown handoffs without poisoning a sibling", async () => {
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcps: [
+          {
+            ...readCall("split", "a"),
+            announcement: { ServerName: target.ServerName },
+            permission: { rawInput: { ToolName: "read" } },
+          },
+          { ...readCall("conflict", "a"), announcement: { ServerName: "other" }, permission: { rawInput: input("a") } },
+          { ...readCall("retarget", "a"), permission: { rawInput: input("b") } },
+          { ...readCall("bad", "a"), announcement: "not an object" },
+          {
+            ...readCall("terminal", "a"),
+            announcement: null,
+            updates: [{ status: "failed" }],
+            permission: { rawInput: input("a") },
+          },
+          {
+            ...readCall("unknown", "a"),
+            announcement: {},
+            permission: { rawInput: { ...input("a"), ToolName: "other" } },
+          },
+          { ...readCall("stale", "a"), announcement: target, permission: { rawInput: input("a") } },
+          {
+            ...readCall("invalid", "a"),
+            announcement: {},
+            permission: { rawInput: { ...target, Arguments: { path: 1 } } },
+          },
+          { ...readCall("wrongName", "a"), announcement: {}, permission: { name: "read_file", rawInput: input("a") } },
+          readCall("good", "b"),
+        ],
+        notifyAfter: [chunk("done")],
+        reply: END,
+      },
+    ]);
+    const history = [user("read b")];
+    const first = await run(h, opts(history, { tools: [READ_TOOL] }));
+    expect(errorsOf(first)).toEqual([]);
+    expect(first.filter((p) => p.type === "tool-call").map((p) => p.toolCallId)).toEqual(["good"]);
+    const second = await run(
+      h,
+      opts([...history, assistantCall("good", { path: "b" }), toolResult("good", "B")], { tools: [READ_TOOL] }),
+    );
+    expect(textOf(second)).toBe("done");
+    expect(bridgeTexts(h)).toEqual(["B"]);
+    expect(permissionReplies(h)).toEqual([
+      ...Array(9).fill({ outcome: "selected", optionId: "deny" }),
+      { outcome: "selected", optionId: "allow" },
+    ]);
+    expect(h.deps.pool.get("ses-1")!.pending.size).toBe(0);
+  });
+
+  it("never authorizes a permission before its announcement or from a previous prompt", async () => {
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      { expect: "session/prompt", notify: [bridgeToolCall("old", "a"), chunk("first")], reply: END },
+      {
+        expect: "session/prompt",
+        earlyPermission: { toolCallId: "old" },
+        rounds: [
+          {
+            earlyPermission: { toolCallId: "early", name: "call_mcp_tool", rawInput: input("b") },
+            notify: [bridgeToolCall("early", "b"), chunk("second")],
+          },
+        ],
+        reply: END,
+      },
+    ]);
+    const history = [user("before")];
+    const options = { tools: [READ_TOOL] };
+    expect(textOf(await run(h, opts(history, options)))).toBe("first");
+    const second = await run(h, opts([...history, assistant("first"), user("after")], options));
+    expect(textOf(second)).toBe("second");
+    expect(second.some((p) => p.type === "tool-call")).toBe(false);
+    expect(permissionReplies(h)).toEqual(Array(2).fill({ outcome: "selected", optionId: "deny" }));
+    expect(h.recv("session/cancel")).toEqual([]);
+  });
+
+  it.each([
+    ["ID only", { updates: [{ status: "in_progress", rawInput: null }] }],
+    ["null input", { permission: { rawInput: null } }],
+  ] as const)("delivers the original tool input through an unchanged update (%s)", async (_, unchanged) => {
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      {
+        expect: "session/prompt",
+        callMcp: { ...readCall("t1", "a"), ...unchanged },
         notifyAfter: [chunk("done")],
         reply: END,
       },
@@ -109,20 +267,25 @@ describe("AgyLanguageModel bridge calls", () => {
     expect((await savedRecord(h)).messageHashes).toHaveLength(3);
   });
 
-  it("emits concurrent bridge calls in one step and resolves them in issue order", async () => {
+  it.each([false, true])("concurrent calls preserve issue order (partial: %s)", async (partial) => {
     const h = harness([
       INIT,
       AUTH,
       NEW,
       {
         expect: "session/prompt",
-        callMcps: [readCall("t1", "a"), readCall("t2", "b")],
+        callMcps: partial
+          ? [{ ...readCall("t1", "a"), announcement: {}, updates: [{ rawInput: input("a") }] }, readCall("t2", "b")]
+          : [readCall("t1", "a"), readCall("t2", "b")],
         notifyAfter: [chunk("done")],
         reply: END,
       },
     ]);
     const first = await run(h, opts([user("read both")], { tools: [READ_TOOL] }));
-    expect(first.filter((p) => p.type === "tool-call").map((p) => p.toolCallId)).toEqual(["t1", "t2"]);
+    expect(first.filter((p) => p.type === "tool-call").map((p) => [p.toolCallId, p.input])).toEqual([
+      ["t1", '{"path":"a"}'],
+      ["t2", '{"path":"b"}'],
+    ]);
     expect(finishOf(first).finishReason.unified).toBe("tool-calls");
 
     const live = h.deps.pool.get("ses-1")!;
@@ -355,6 +518,34 @@ describe("AgyLanguageModel bridge calls", () => {
 
     live.cancelTurn();
     await Promise.all([c1, c2, Effect.runPromise(turn.done)]);
+  });
+
+  it("withdraws an already parked sibling that fails while waiting for an earlier call", async () => {
+    const h = harness([
+      INIT,
+      AUTH,
+      NEW,
+      PROMPT_OK,
+      {
+        expect: "session/prompt",
+        notify: [bridgeToolCall("t1", "a"), bridgeToolCall("t2", "b")],
+        waitCancel: true,
+        reply: { stopReason: "cancelled" },
+      },
+    ]);
+    await run(h, opts([user("warm")], { tools: [READ_TOOL] }));
+    const live = h.deps.pool.get("ses-1")!;
+    const pending = run(h, opts([user("warm"), assistant("ok"), user("parallel")], { tools: [READ_TOOL] }));
+    const turn = await waitFor(() => live.turn?.pendingBridgeParts.size === 2 && live.turn);
+    const sibling = live.pending.claim("read", { path: "b" });
+    turn.receive({ sessionUpdate: "tool_call_update", toolCallId: "t2", status: "failed" }, live.pending, live.bridge);
+    const first = live.pending.claim("read", { path: "a" });
+    const parts = await pending;
+    expect(parts.filter((part) => part.type === "tool-call").map((part) => part.toolCallId)).toEqual(["t1"]);
+    expect(live.pending.has("t2")).toBe(false);
+    expect((await sibling).isError).toBe(true);
+    live.cancelTurn();
+    await Promise.all([first, Effect.runPromise(turn.done)]);
   });
 });
 

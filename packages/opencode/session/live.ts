@@ -3,13 +3,7 @@ import { type AgyCredentials, buildAgyEnv } from "../acp/env";
 import type { PoolEntry, ProcessPool } from "../acp/pool";
 import { AgyAcpProcess, type NewSessionParams, SessionSelectionError } from "../acp/process";
 import { JsonRpcError } from "../acp/rpc";
-import type {
-  AcpContentBlock,
-  AcpModelInfo,
-  AcpPermissionRequest,
-  AcpPermissionResponse,
-  AcpToolCall,
-} from "../acp/wire";
+import type { AcpContentBlock, AcpModelInfo, AcpPermissionRequest, AcpPermissionResponse } from "../acp/wire";
 import { PendingTools } from "../bridge/pending";
 import { decidePermission } from "../bridge/permission";
 import { type BridgeToolDef, McpBridge } from "../bridge/server";
@@ -72,11 +66,6 @@ export type LiveSessionConfig = {
     }
 );
 
-function mergeCall(previous: AcpToolCall | undefined, update: AcpToolCall): AcpToolCall {
-  const defined = Object.fromEntries(Object.entries(update).filter(([, value]) => value !== undefined));
-  return { ...previous, ...defined, toolCallId: update.toolCallId };
-}
-
 function missingSession(error: Error): boolean {
   // A selection error means agy already attached, even if the RPC code matches.
   if (error instanceof SessionSelectionError || !(error instanceof JsonRpcError)) return false;
@@ -100,7 +89,6 @@ export class LiveSession implements PoolEntry {
   initialSync: "replay" | "recover-pending" | undefined;
   turnSeq = 0;
   private deferredBlocks: AcpContentBlock[] = [];
-  private readonly toolCalls = new Map<string, AcpToolCall>();
   private readonly deadListeners: Array<() => void> = [];
   readonly usage: SessionUsage;
 
@@ -215,7 +203,6 @@ export class LiveSession implements PoolEntry {
   }
 
   readonly close = Effect.fnUntraced(function* (this: LiveSession) {
-    this.toolCalls.clear();
     this.deferredBlocks.length = 0;
     this.pending.rejectAll(CANCELLED_TEXT);
     this.pending.takeLateResults();
@@ -302,18 +289,24 @@ export class LiveSession implements PoolEntry {
   });
 
   private onPermission(req: AcpPermissionRequest): AcpPermissionResponse {
-    const id = req.toolCall?.toolCallId;
-    const toolCall = mergeCall(this.toolCalls.get(id), req.toolCall);
+    const id = req.toolCall.toolCallId;
+    const turn = req.sessionId === this.agySessionId ? this.turn : undefined;
+    const call = turn?.permissionCall(req.toolCall);
+    const toolCall = call ?? req.toolCall;
     if (this.config.role === "side") {
       this.log("warn", `agy-acp: rejected agy tool ${toolCall.name ?? "(unknown)"} (call ${id}) in side call`);
       const reject = req.options?.find((o) => o.kind === "reject_once");
       if (reject) return { outcome: { outcome: "selected", optionId: reject.optionId } };
       return { outcome: { outcome: "cancelled" } };
     }
-    const { response, allowed } = decidePermission({ ...req, toolCall });
-    if (allowed) {
-      this.turn?.park(id);
+    const { response, allowed } = decidePermission(
+      { ...req, toolCall },
+      (target) => !!call && !!this.bridge?.accepts(target),
+    );
+    if (allowed && response.outcome.outcome === "selected" && turn && this.bridge) {
+      turn.approveCall(toolCall, this.pending, this.bridge);
     } else {
+      turn?.closeCall(id, this.pending);
       this.log("warn", `agy-acp: rejected agy tool ${toolCall.name ?? "(unknown)"} (call ${id})`);
     }
     return response;
@@ -330,14 +323,10 @@ export class LiveSession implements PoolEntry {
     const turn = new LiveTurn(idPrefix);
     this.turn = turn;
     const unsubscribe = this.proc.onUpdate(sessionId, (u) => {
-      if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
-        const merged = mergeCall(this.toolCalls.get(u.toolCallId), u);
-        this.toolCalls.set(u.toolCallId, merged);
-      }
       const size = contextLimit(u);
       const modelId = this.currentModelId ?? this.config.session.modelId;
       if (size !== undefined && modelId) report?.(modelId, size);
-      const violation = turn.receive(u, this.pending, this.config.role);
+      const violation = turn.receive(u, this.pending, this.bridge);
       if (violation) this.proc.cancel(sessionId);
     });
     // A parked prompt may settle between SDK calls, with no reader attached.
@@ -355,6 +344,7 @@ export class LiveSession implements PoolEntry {
     const turn = this.turn;
     if (turn && !turn.settled && this.agySessionId) this.proc.cancel(this.agySessionId);
     this.pending.rejectAll(CANCELLED_TEXT);
+    turn?.finishCalls(this.pending);
   }
 
   dispose(): Promise<void> {
